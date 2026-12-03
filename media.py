@@ -5,10 +5,11 @@ Each beat is one character SPEAKING:
     no key), with a different pitch and rate per character, so no
     two speakers sound the same and nobody sounds flat;
   * the speaker's tight headshot portrait fills the screen while
-    they talk in their own voice, animated as a 2D puppet: head
-    tilt, breathing sway, a bigger voice-synced bob, a punch
-    zoom on "!" / "?" lines, and a slide/scale-in when the speaker
-    changes. NO mouth is drawn: a drawn mouth was tried twice and
+    they talk in their own voice, with a SMOOTH slow drift only:
+    a slow Ken Burns zoom and a slow one-direction pan across the
+    beat, a tiny slow nod, a smooth punch zoom on "!" / "?" lines,
+    and a slide/scale-in when the speaker changes. NO mouth is
+    drawn: a drawn mouth was tried twice and
     landed in the wrong place both times (on the chest, then above
     the real lips / under the beak), so it was removed rather than
     shipped broken. There is NO portrait box
@@ -26,9 +27,11 @@ HONEST LIMITS (do not oversell this):
     lid drawn even slightly off the eyes would look as bad as the
     mouth did. It was dropped, not shipped unverified.
   * This is NOT true generated video clips. Free tools cannot
-    generate a moving video per beat. What moves is the puppet
-    animation (tilt, sway, breathing, punch zoom, slide-in) and
-    the scene zoom/pan.
+    generate a moving video per beat. What moves is a slow smooth
+    drift (zoom + pan), a tiny nod, a smooth punch zoom and a
+    slide-in, plus the scene zoom/pan. The earlier version's
+    tilt/sway/voice-bob made the whole photo shake, so it was
+    removed on 2026-12-03 — see _puppet_frame.
   * No gTTS anywhere: it is the flattest free voice and is only
     ever used for throwaway lines. Main characters use expressive
     neural Edge voices only. No paid voice service is used.
@@ -335,14 +338,20 @@ SCENE_DUR = 0.7  # establishing shot of the scene at the start of each beat
 # than no drawn mouth at all. Portraits now move with head bob + slow zoom
 # while the character speaks in their own voice. Do not re-add a drawn
 # mouth unless its position is verified frame-by-frame on a real render.
+# Same for motion: the portrait moves with a slow smooth drift only
+# (see _puppet_frame) — the old voice-synced bob shook the whole photo.
 
 def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
-    """Per-frame voice energy 0..1 from the audio loudness envelope (drives the head bob).
+    """Per-frame voice energy 0..1 from the audio loudness envelope.
 
     Same approach as the Nov 30 lip-sync pipeline: decode to 16 kHz
     mono, RMS per frame, envelope follower (instant attack, slow
     release), normalised to the 95th percentile. Loud = mouth open.
     This is NOT phoneme-perfect: it knows loudness, not letters.
+    NOTE 2026-12-03: the envelope is used ONLY to pick the punch
+    moment in _render_talking_portrait — it no longer drives any
+    per-frame motion, because the voice-synced bob made the whole
+    photo shake.
     """
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
@@ -377,47 +386,56 @@ def _puppet_frame(big, t, duration, op, punch_t, intro_dir):
     No face coordinates are used anywhere here — the whole portrait
     is tilted, scaled and shifted as one rigid puppet, so nothing
     can land on the wrong part of a face the way the drawn mouth
-    did. All motion is driven by time t (seconds) and op, the
-    voice energy 0..1 for this frame (from _audio_openness).
+    did.
 
-    Motion, all combined into a single affine transform (one
-    resample per frame):
-      * head tilt: +/-2 degrees, slow sine sway, stronger when loud;
-      * breathing: scale pulsing ~1.00-1.03 on a ~3.2 s cycle, plus
-        a little extra scale when the voice is loud;
-      * sway + bob: horizontal sway +/-6 px, vertical bob with a
-        total swing of ~15 px (8-12 px visible at 1080x1920);
-      * punch zoom: on "!" / "?" lines, a quick ~6% zoom-in centred
-        on the loudest moment (punch_t), easing back over ~0.7 s;
-      * slide/scale-in: first 0.4 s, the portrait slides in from
-        the side (direction alternates per beat) and settles from
-        ~5% zoomed-in, so a speaker change is a transition, not a
-        hard cut.
-    big is the portrait overscanned to 1200x2133, so the tilt and
-    zoom never expose a black edge.
+    NOTE 2026-12-03 (shake fix): the first puppet version moved the
+    whole photo every frame — tilt +/-2 deg oscillating, a 1.3 Hz
+    wobble, and a voice-energy bob of up to 7 px that jumped with
+    every loudness change. On screen that read as the entire photo
+    shaking/wobbling, and the user hated it ("whats that photo
+    shaking unnecessarily???"). ALL of that is removed. Motion now
+    is SMOOTH, SLOW and MONOTONIC — nothing oscillates, nothing
+    follows the voice energy frame to frame, and adjacent frames
+    differ by ~1 px at most at the frame edges:
+      * slow drift zoom: scale 1.00 -> 1.05, linear across the beat;
+      * slow pan: one direction per beat (intro_dir, alternating),
+        ~24 px total across the beat, linear;
+      * tiny slow nod: one gentle cycle per beat, <=0.4 deg — so
+        slow (max ~0.03 deg/frame) it cannot read as shaking;
+      * punch zoom: on "!" / "?" lines, a smooth raised-cosine
+        bump of +4% over 1.0 s centred on the loudest moment
+        (punch_t) — eases in and out, no snap;
+      * slide/scale-in: first 0.4 s, the portrait slides in ~30 px
+        from the side (direction alternates per beat) and settles
+        from ~4% zoomed-in, so a speaker change is a transition,
+        not a hard cut.
+    `op` (per-frame voice energy) is deliberately NOT used for
+    motion any more — it only picks the punch moment in
+    _render_talking_portrait. big is the portrait overscanned to
+    1200x2133, so the drift and zoom never expose a black edge.
     """
-    # Head tilt, +/-2 degrees.
-    ang = 2.0 * math.sin(2 * math.pi * t / 3.1 + 0.5) * (0.6 + 0.4 * op)
+    # Progress across the beat, 0..1, monotonic.
+    u = min(max(t / max(duration, 0.01), 0.0), 1.0)
+    # Slow drift zoom: 1.00 -> 1.05, linear.
+    scale = 1.0 + 0.05 * u
+    # Slow pan: one direction per beat, ~24 px total, linear.
+    tx = 24.0 * (u - 0.5) * intro_dir
+    ty = 0.0
+    # Tiny slow nod: one gentle cycle per beat, <=0.4 deg.
+    ang = 0.4 * math.sin(2 * math.pi * u)
     th = math.radians(ang)
-    # Breathing scale ~1.00-1.03.
-    scale = 1.015 + 0.012 * math.sin(2 * math.pi * t / 3.2) + 0.008 * op
-    # Punch zoom on the emphatic moment.
+    # Punch zoom: smooth raised-cosine bump, 1.0 s wide, +4%.
     if punch_t is not None:
-        if punch_t <= t <= punch_t + 0.3:
-            pe = (t - punch_t) / 0.3
-        elif t > punch_t + 0.3:
-            pe = math.exp(-(t - (punch_t + 0.3)) / 0.7)
-        else:
-            pe = 0.0
-        scale *= 1.0 + 0.06 * pe
-    # Slide/scale-in, first 0.4 s.
-    tx = 6.0 * math.sin(2 * math.pi * t / 2.6) + 3.0 * op * math.sin(2 * math.pi * t * 1.3)
-    ty = 4.0 * math.sin(2 * math.pi * t / 2.0 + 0.7) + 7.0 * op - 3.0
+        dt = t - punch_t
+        if -0.5 <= dt <= 0.5:
+            pe = 0.5 * (1.0 - math.cos(2 * math.pi * (dt + 0.5) / 1.0))
+            scale *= 1.0 + 0.04 * pe
+    # Slide/scale-in, first 0.4 s (cubic ease-out).
     if t < 0.4:
-        u = t / 0.4
-        ease = 1.0 - (1.0 - u) ** 3
-        tx += intro_dir * 55.0 * (1.0 - ease)
-        scale *= 1.0 + 0.05 * (1.0 - ease)
+        e = t / 0.4
+        ease = 1.0 - (1.0 - e) ** 3
+        tx += intro_dir * 30.0 * (1.0 - ease)
+        scale *= 1.0 + 0.04 * (1.0 - ease)
     scale = min(max(scale, 0.98), 1.12)
     # Affine: output pixel (x, y) maps to source pixel
     # (a*x + b*y + c, d*x + e*y + f), centre (600, 1066.5) of big.
@@ -438,11 +456,12 @@ def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4
     drawn: a drawn mouth was tried twice and both times landed in
     the wrong place (first on the chest, then ~100px above the real
     lips on Leo, and as a floating pill under the Owl's beak). The
-    shot moves as a 2D puppet instead — see _puppet_frame: head
-    tilt, breathing, sway/bob, a punch zoom on "!" / "?" lines
-    (punch=True), and a slide/scale-in (intro_dir +1/-1, alternating
-    per beat). There is deliberately NO inset box and NO overlay on
-    a scene: this clip is the whole frame.
+    shot moves with a slow smooth drift instead — see _puppet_frame:
+    slow zoom + one-direction pan, a tiny slow nod, a smooth punch
+    zoom on "!" / "?" lines (punch=True), and a slide/scale-in
+    (intro_dir +1/-1, alternating per beat). There is deliberately
+    NO inset box and NO overlay on a scene: this clip is the whole
+    frame.
     """
     img = Image.open(portrait_path).convert("RGB")
     if img.size != (W, H):
