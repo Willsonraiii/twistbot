@@ -5,12 +5,13 @@ Each beat is one character SPEAKING:
     no key), with a different pitch and rate per character, so no
     two speakers sound the same and nobody sounds flat;
   * the speaker's tight headshot portrait fills the screen while
-    they talk in their own voice, with a small head bob synced
-    to the audio and a slow zoom. NO mouth is drawn: a drawn mouth
-    was tried twice and landed in the wrong place both times (on
-    the chest, then above the real lips / under the beak), so it
-    was removed rather than shipped broken. There is NO portrait
-    box
+    they talk in their own voice, animated as a 2D puppet: head
+    tilt, breathing sway, a bigger voice-synced bob, a punch
+    zoom on "!" / "?" lines, and a slide/scale-in when the speaker
+    changes. NO mouth is drawn: a drawn mouth was tried twice and
+    landed in the wrong place both times (on the chest, then above
+    the real lips / under the beak), so it was removed rather than
+    shipped broken. There is NO portrait box
     pasted over the scene: each beat starts with a short
     establishing shot of the scene (0.7 s, Ken Burns motion),
     then cuts to the full-screen talking portrait;
@@ -20,9 +21,14 @@ HONEST LIMITS (do not oversell this):
   * There is NO lip-sync and NO drawn mouth. A drawn mouth flap
     was tried twice and landed in the wrong place both times, so
     it was removed on 2026-12-03 rather than shipped broken.
+    There is also NO eye blink: the eye positions face detection
+    gave were as unreliable as the mouth positions, and a blink
+    lid drawn even slightly off the eyes would look as bad as the
+    mouth did. It was dropped, not shipped unverified.
   * This is NOT true generated video clips. Free tools cannot
-    generate a moving video per beat. What moves is the head bob,
-    the slow zoom, and the scene zoom/pan.
+    generate a moving video per beat. What moves is the puppet
+    animation (tilt, sway, breathing, punch zoom, slide-in) and
+    the scene zoom/pan.
   * No gTTS anywhere: it is the flattest free voice and is only
     ever used for throwaway lines. Main characters use expressive
     neural Edge voices only. No paid voice service is used.
@@ -364,17 +370,79 @@ def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
 
 
 
-def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4, fps=25):
+
+def _puppet_frame(big, t, duration, op, punch_t, intro_dir):
+    """One frame of the 2D puppet animation, whole-image only.
+
+    No face coordinates are used anywhere here — the whole portrait
+    is tilted, scaled and shifted as one rigid puppet, so nothing
+    can land on the wrong part of a face the way the drawn mouth
+    did. All motion is driven by time t (seconds) and op, the
+    voice energy 0..1 for this frame (from _audio_openness).
+
+    Motion, all combined into a single affine transform (one
+    resample per frame):
+      * head tilt: +/-2 degrees, slow sine sway, stronger when loud;
+      * breathing: scale pulsing ~1.00-1.03 on a ~3.2 s cycle, plus
+        a little extra scale when the voice is loud;
+      * sway + bob: horizontal sway +/-6 px, vertical bob with a
+        total swing of ~15 px (8-12 px visible at 1080x1920);
+      * punch zoom: on "!" / "?" lines, a quick ~6% zoom-in centred
+        on the loudest moment (punch_t), easing back over ~0.7 s;
+      * slide/scale-in: first 0.4 s, the portrait slides in from
+        the side (direction alternates per beat) and settles from
+        ~5% zoomed-in, so a speaker change is a transition, not a
+        hard cut.
+    big is the portrait overscanned to 1200x2133, so the tilt and
+    zoom never expose a black edge.
+    """
+    # Head tilt, +/-2 degrees.
+    ang = 2.0 * math.sin(2 * math.pi * t / 3.1 + 0.5) * (0.6 + 0.4 * op)
+    th = math.radians(ang)
+    # Breathing scale ~1.00-1.03.
+    scale = 1.015 + 0.012 * math.sin(2 * math.pi * t / 3.2) + 0.008 * op
+    # Punch zoom on the emphatic moment.
+    if punch_t is not None:
+        if punch_t <= t <= punch_t + 0.3:
+            pe = (t - punch_t) / 0.3
+        elif t > punch_t + 0.3:
+            pe = math.exp(-(t - (punch_t + 0.3)) / 0.7)
+        else:
+            pe = 0.0
+        scale *= 1.0 + 0.06 * pe
+    # Slide/scale-in, first 0.4 s.
+    tx = 6.0 * math.sin(2 * math.pi * t / 2.6) + 3.0 * op * math.sin(2 * math.pi * t * 1.3)
+    ty = 4.0 * math.sin(2 * math.pi * t / 2.0 + 0.7) + 7.0 * op - 3.0
+    if t < 0.4:
+        u = t / 0.4
+        ease = 1.0 - (1.0 - u) ** 3
+        tx += intro_dir * 55.0 * (1.0 - ease)
+        scale *= 1.0 + 0.05 * (1.0 - ease)
+    scale = min(max(scale, 0.98), 1.12)
+    # Affine: output pixel (x, y) maps to source pixel
+    # (a*x + b*y + c, d*x + e*y + f), centre (600, 1066.5) of big.
+    co, si = math.cos(th), math.sin(th)
+    a, b = co / scale, si / scale
+    d, e = -si / scale, co / scale
+    c = 600 - a * 540 - b * 960 + tx
+    f = 1066.5 - d * 540 - e * 960 + ty
+    return big.transform((W, H), Image.AFFINE, (a, b, c, d, e, f),
+                         resample=Image.BICUBIC, fillcolor=(0, 0, 0))
+
+
+def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4,
+                           fps=25, punch=False, intro_dir=1):
     """Render the speaker's portrait FULL-SCREEN (1080x1920) talking.
 
     portrait_path must already be fitted to 1080x1920. NO mouth is
     drawn: a drawn mouth was tried twice and both times landed in
     the wrong place (first on the chest, then ~100px above the real
     lips on Leo, and as a floating pill under the Owl's beak). The
-    shot moves with a small head bob synced to the voice and a slow
-    zoom, while the character speaks in their own voice. There is
-    deliberately NO inset box and NO overlay on a scene: this clip
-    is the whole frame.
+    shot moves as a 2D puppet instead — see _puppet_frame: head
+    tilt, breathing, sway/bob, a punch zoom on "!" / "?" lines
+    (punch=True), and a slide/scale-in (intro_dir +1/-1, alternating
+    per beat). There is deliberately NO inset box and NO overlay on
+    a scene: this clip is the whole frame.
     """
     img = Image.open(portrait_path).convert("RGB")
     if img.size != (W, H):
@@ -382,8 +450,9 @@ def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4
         img = img.resize((math.ceil(img.width * r), math.ceil(img.height * r)), Image.LANCZOS)
         l, t = (img.width - W) // 2, (img.height - H) // 2
         img = img.crop((l, t, l + W, t + H))
-    # Overscan for the head bob: crop a moving 1080x1920 window.
-    big = img.resize((1140, 2028), Image.LANCZOS)
+    # Overscan for the puppet motion (tilt/zoom/pan): a 1200x2133
+    # canvas leaves a margin so no transform exposes a black edge.
+    big = img.resize((1200, 2133), Image.LANCZOS)
     colour = _hex_to_rgb(speaker_colour(speaker))
     try:
         font_name = ImageFont.truetype(FONT_PATH, 44)
@@ -391,6 +460,11 @@ def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4
         font_name = ImageFont.load_default()
     n_frames = max(1, int(round(duration * fps)))
     openness = _audio_openness(mp3_path, n_frames, fps=fps)
+    # Punch moment: the loudest frame in the middle of the line.
+    punch_t = None
+    if punch:
+        lo, hi = n_frames // 4, max(n_frames // 4 + 1, (3 * n_frames) // 4)
+        punch_t = float(int(np.argmax(openness[lo:hi])) + lo) / fps
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0",
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
@@ -399,8 +473,7 @@ def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4
     try:
         for i in range(n_frames):
             op = float(openness[i])
-            dy = int(round(3 * op)) - 1  # tiny head bob with the voice
-            frame = big.crop((30, 54 + dy, 30 + W, 54 + dy + H))
+            frame = _puppet_frame(big, i / fps, duration, op, punch_t, intro_dir)
             d = ImageDraw.Draw(frame)
             # Speaker name chip, in the speaker's colour.
             nw = d.textlength(speaker, font=font_name)
@@ -438,7 +511,21 @@ def write_ass(words, path, group=3):
            "100,100,0,0,1,7,2,2,60,60,400,1\n\n[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,"
            "MarginV,Effect,Text\n")
     lines = []
-    groups = [words[i:i + group] for i in range(0, len(words), group)]
+    # Groups must never cross a speaker change: the old global chunking
+    # could put the last words of one character and the first word of
+    # the next in one caption ("Leo: IS GONE LOOK" over the Owl).
+    # Chunk each same-speaker run separately instead.
+    runs = []
+    for w in words:
+        sp = w[3] if len(w) > 3 else ""
+        if runs and runs[-1][0] == sp:
+            runs[-1][1].append(w)
+        else:
+            runs.append((sp, [w]))
+    groups = []
+    for _sp, run in runs:
+        for i in range(0, len(run), group):
+            groups.append(run[i:i + group])
     for gi, g in enumerate(groups):
         sp = g[0][3] if len(g[0]) > 3 else ""
         for k, (s, e, _) in enumerate([(w[0], w[1], w[2]) for w in g]):
@@ -459,14 +546,18 @@ def write_ass(words, path, group=3):
 
 
 def zoom(i, N):
-    c = "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+    """Ken Burns for the 0.7 s scene shot, pan direction alternating
+    per beat so no two scenes move the same way. Every variant has
+    both a zoom drift and a slow horizontal pan (left on even beats,
+    right on odd beats, reversing with k)."""
     k = i % 4
-    if k == 0:
-        return f"z='1+0.15*on/{N}':{c}"
-    if k == 1:
-        return f"z='1.15-0.15*on/{N}':{c}"
-    if k == 2:
+    if k == 0:  # zoom in, pan right
+        return f"z='1+0.15*on/{N}':x='(iw-iw/zoom)*on/{N}':y='ih/2-(ih/zoom/2)'"
+    if k == 1:  # zoom out, pan left
+        return f"z='1.15-0.15*on/{N}':x='(iw-iw/zoom)*(1-on/{N})':y='ih/2-(ih/zoom/2)'"
+    if k == 2:  # pan right at fixed zoom
         return f"z='1.18':x='(iw-iw/zoom)*on/{N}':y='ih/2-(ih/zoom/2)'"
+    # pan left at fixed zoom
     return f"z='1.18':x='(iw-iw/zoom)*(1-on/{N})':y='ih/2-(ih/zoom/2)'"
 
 
@@ -520,7 +611,9 @@ def render(story, wd, out):
         # drawn on it either.
         ppath = portraits.get(speaker) or img
         talk_mp4 = f"{wd}/{i}-talk.mp4"
-        _render_talking_portrait(ppath, mp3, d, speaker, talk_mp4)
+        _render_talking_portrait(ppath, mp3, d, speaker, talk_mp4,
+                                 punch=line.rstrip().endswith(("!", "?")),
+                                 intro_dir=1 if i % 2 == 0 else -1)
         clips.append(f"{wd}/{i}-scene.mp4")
         clips.append(talk_mp4)
         wavs.append(f"{wd}/{i}.wav")
