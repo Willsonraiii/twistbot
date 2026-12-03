@@ -52,6 +52,27 @@ HONEST LIMITS (do not oversell this):
   * No gTTS anywhere: it is the flattest free voice and is only
     ever used for throwaway lines. Main characters use expressive
     neural Edge voices only. No paid voice service is used.
+  * IMAGES COST POLLEN, AND POLLEN RUNS OUT. Flux costs ~0.002
+    Pollen per image, ~12 images per episode, so one episode is
+    ~0.024 Pollen; the free Quest Pollen for a first key (0.25)
+    covers about 10 episodes. When the balance hits zero the
+    authenticated endpoint returns 402 — and on 2026-12-03 that
+    hard-failed a whole episode, because the keyed call was the
+    only path. Since then gen_image FALLS BACK automatically to
+    the free keyless classic endpoint (50 s between images, so a
+    12-image episode takes ~10 minutes instead of ~1), and the
+    episode COMPLETES instead of failing. The fallback is
+    per-episode: each new episode tries the keyed path first
+    once, so if the user claims more free Quest Pollen at
+    enter.pollinations.ai, the fast path comes back on its own.
+    Two fallback-only limits: the keyless endpoint mangles long
+    prompts (a ~900-char beat prompt came back as an unrelated
+    forest), so the fallback sends a shortened ~350-char prompt
+    — tested on-prompt; and it ignores nologo, so fallback
+    images carry a small pollinations.ai watermark. The keyed
+    path has neither problem. Gemini image is NOT a fallback:
+    free Gemini keys have limit 0 for image models (429 that
+    never clears).
 """
 import os, glob, random, asyncio, subprocess, base64, io, math, shutil, time, hashlib
 import requests
@@ -68,6 +89,20 @@ POLL_MODEL = os.environ.get("POLLINATIONS_IMAGE_MODEL", "flux")
 # Classic (keyless) Pollinations allows 1 image at a time, >=45s apart per IP.
 # With a key, gen.pollinations.ai has no such per-IP wait.
 _LAST_POLL = 0.0
+# Set True for the rest of the current episode once the authenticated
+# endpoint fails with 401/402, so the remaining images in the episode
+# go straight to the keyless fallback instead of retrying a dead key
+# once per image. Reset at the start of every render() call, so each
+# new episode tries the fast keyed path first once — if the user has
+# claimed more free Quest Pollen since, the fast path comes back.
+_KEYED_DEAD = False
+
+
+class _PollenEmpty(RuntimeError):
+    """Authenticated Pollinations is unusable right now: 402 means the
+    Pollen balance is empty, 401 means the key was rejected. Either
+    way the episode must fall back to the keyless classic endpoint
+    instead of hard-failing — see gen_image."""
 GEM_IMGS = [x for x in [os.environ.get("GEMINI_IMAGE_MODEL", "")] + ["gemini-3.1-flash-image", "gemini-2.5-flash-image"] if x]
 VOICE_OWL = os.environ.get("VOICE_OWL", "en-GB-RyanNeural")
 RATE = os.environ.get("VOICE_RATE", "+8%")
@@ -191,9 +226,19 @@ def ensure_assets():
 def _pollinations_keyed(prompt, seed, out):
     """Authenticated image via gen.pollinations.ai. Needs a free sk_ key.
 
-    Flux is the free model: ~0.002 Pollen per image, paid from free Quest
-    Pollen (0.25 Pollen for creating your first key, more quests in the
-    dashboard). No 45-second per-IP wait on this endpoint.
+    Flux is the cheapest healthy flat-rate model: ~0.002 Pollen per
+    image, paid from free Quest Pollen (0.25 Pollen for creating your
+    first key, more quests in the dashboard) — checked against the
+    live model list 2026-12-03, flux.1-schnell is still the cheapest
+    known flat-rate healthy image model (z-image-turbo 0.004, FLUX.2
+    Klein 0.005; the Microsoft MAI models look cheaper per token but
+    are token-priced with an unknown per-image cost, are tuned for
+    realistic photos not cartoon scenes, and were not switched to).
+    No 45-second per-IP wait on this endpoint. On 401/402 this
+    raises _PollenEmpty (NOT a plain error) so gen_image falls back
+    to the keyless endpoint instead of failing the episode — on
+    2026-12-03 a 402 hard-failed a whole episode because there was
+    no fallback after the keyed call.
     """
     from urllib.parse import quote
     r = requests.get(
@@ -203,10 +248,10 @@ def _pollinations_keyed(prompt, seed, out):
         headers={"Authorization": f"Bearer {POLL_KEY}"},
         timeout=240)
     if r.status_code == 401:
-        raise RuntimeError(
+        raise _PollenEmpty(
             "pollinations: 401 - key rejected. Use a secret sk_ key, not pk_")
     if r.status_code == 402:
-        raise RuntimeError(
+        raise _PollenEmpty(
             "pollinations: 402 - Pollen balance empty. Claim free Quest "
             "Pollen at enter.pollinations.ai, then retry")
     if r.status_code != 200 or "image" not in r.headers.get("content-type", ""):
@@ -214,45 +259,159 @@ def _pollinations_keyed(prompt, seed, out):
     open(out, "wb").write(r.content)
 
 
+def _classic_prompt(prompt):
+    """Shorten a beat prompt for the keyless classic endpoint.
+
+    The classic endpoint mangles very long prompts: a ~900-char beat
+    prompt came back as an unrelated dark forest (tested 2026-12-03),
+    while a ~280-char prompt with the same content came back on-prompt
+    (Leo shocked in the museum hall, empty case in front of him). So
+    the fallback sends only the core, ~300 chars, with the character
+    description FIRST (the model weights early tokens most — when the
+    cast came last, the endpoint drew a marble statue instead of Leo),
+    then the visual action, then the setting if it fits, plus a short
+    style tail. The keyed endpoint gets the full prompt; only the
+    fallback is shortened. NOTE: the classic endpoint also ignores
+    nologo — its images carry a small pollinations.ai watermark. That
+    is a fallback-only limitation; the keyed path has no watermark.
+    Even shortened, classic generations are less reliable than keyed
+    flux at matching characters and key objects — the fallback
+    guarantees the episode still gets made, not that every fallback
+    image is perfectly on-prompt. Claiming more free Quest Pollen
+    (fast keyed path) is still the real fix for quality.
+    """
+    core = prompt
+    if "On screen:" in prompt:
+        core = prompt.split("On screen:", 1)[1].strip()
+    cast, setting = "", ""
+    if "Characters:" in core:
+        core, cast = core.split("Characters:", 1)
+        cast = cast.strip().rstrip(".")
+    if "Setting:" in core:
+        visual, setting = core.split("Setting:", 1)
+        visual, setting = visual.strip().rstrip("."), setting.strip().rstrip(".")
+    else:
+        visual = core.strip().rstrip(".")
+    # Character first, then the action, then the setting if it fits.
+    text = ". ".join(p for p in [cast, visual] if p)
+    if setting and len(text) < 200:
+        text += ". Setting: " + setting
+    if len(text) > 300:
+        cut = text[:300]
+        for sep in (". ", "; "):
+            idx = cut.rfind(sep)
+            if idx > 150:
+                cut = cut[:idx + 1]
+                break
+        text = cut
+    if not text.endswith("."):
+        text += "."
+    return text + " Illustrated storybook art, wide shot, no text."
+
+
 def _pollinations_classic(prompt, seed, out):
-    """Keyless fallback. 1 image at a time, >=45s apart per IP, else 402."""
+    """Keyless fallback. 1 image at a time, >=45s apart per IP, else 402.
+
+    Free, no key — but slow: with the 50 s spacing, a 12-image
+    episode takes ~10 minutes on this path. That is still far better
+    than failing the episode, which is what happened on 2026-12-03
+    when the Pollen balance ran out and there was no fallback.
+    The classic endpoint is also flaky (a 503 killed the first
+    fallback test on 2026-12-03 even though the endpoint was fine
+    minutes later), so 5xx responses and connection errors are
+    retried up to 3 times with a 45 s pause — a single transient
+    503 must not fail the episode either. A 402 (free slot not
+    ready) honours Retry-After up to twice, then fails.
+    """
     global _LAST_POLL
     from urllib.parse import quote
+    prompt = _classic_prompt(prompt)
     wait = 50 - (time.time() - _LAST_POLL)
     if wait > 0:
         time.sleep(wait)
-    for attempt in range(2):
+    retries_402 = 0
+    last_err = None
+    for attempt in range(3):
         _LAST_POLL = time.time()
-        r = requests.get(
-            "https://image.pollinations.ai/prompt/" + quote(prompt[:900]),
-            params={"width": 864, "height": 1536, "seed": seed,
-                    "nologo": "true", "model": "flux"},
-            timeout=240)
+        try:
+            r = requests.get(
+                "https://image.pollinations.ai/prompt/" + quote(prompt),
+                params={"width": 864, "height": 1536, "seed": seed,
+                        "nologo": "true", "model": "flux"},
+                timeout=240)
+        except requests.RequestException as e:
+            last_err = RuntimeError(f"pollinations: classic request failed: {e}")
+            if attempt < 2:
+                time.sleep(45)
+                continue
+            raise last_err
         if r.status_code == 402:
-            # Too soon for the next free slot: honour Retry-After, once.
-            try:
-                delay = int(r.headers.get("Retry-After", "60"))
-            except ValueError:
-                delay = 60
-            if attempt == 0:
+            # Too soon for the next free slot: honour Retry-After,
+            # up to twice — the free window is sometimes longer
+            # than the 50 s spacing (seen 2026-12-03).
+            if retries_402 < 2:
+                retries_402 += 1
+                try:
+                    delay = min(int(r.headers.get("Retry-After", "60")), 120)
+                except ValueError:
+                    delay = 60
                 time.sleep(delay + 5)
                 continue
             raise RuntimeError(
                 "pollinations: status 402 - free slot not ready. "
-                "Add a POLLINATIONS_API_KEY, or wait and retry")
+                "Claim free Quest Pollen at enter.pollinations.ai, "
+                "or wait and retry")
+        if r.status_code >= 500:
+            # Transient server error on the flaky classic endpoint:
+            # retry instead of failing the episode on one bad call.
+            last_err = RuntimeError(f"pollinations: status {r.status_code}")
+            if attempt < 2:
+                time.sleep(45)
+                continue
+            raise last_err
         if r.status_code != 200 or "image" not in r.headers.get("content-type", ""):
             raise RuntimeError(f"pollinations: status {r.status_code}")
         open(out, "wb").write(r.content)
         return
+    raise last_err or RuntimeError("pollinations: classic failed")
 
 
 def gen_image(prompt, seed, out):
+    """Generate one image, with a REAL fallback chain.
+
+    1. Authenticated Pollinations (flux, fast, ~0.002 Pollen/image)
+       — unless the key is missing or the keyed path already failed
+       in this episode.
+    2. If the keyed call comes back 401 (key rejected) or 402
+       (Pollen balance empty), fall back AUTOMATICALLY to the free
+       keyless classic endpoint (50 s between images) and log it
+       clearly — the episode completes slowly instead of failing.
+       Once the keyed path fails, the rest of the episode goes
+       straight to the keyless path (_KEYED_DEAD); a fresh episode
+       retries the keyed path first once, so claiming more free
+       Quest Pollen brings the fast path back on its own.
+    3. Gemini image is only tried if the user explicitly listed
+       "gemini" in IMAGE_PROVIDERS — free Gemini keys have limit 0
+       for image models (429 that never clears), so it is NOT a
+       fallback and is never reached by default.
+    """
+    global _KEYED_DEAD
     errs = []
     for prov in PROVIDERS:
         try:
             if prov == "pollinations":
-                if POLL_KEY:
-                    _pollinations_keyed(prompt, seed, out)
+                if POLL_KEY and not _KEYED_DEAD:
+                    try:
+                        _pollinations_keyed(prompt, seed, out)
+                    except _PollenEmpty as e:
+                        _KEYED_DEAD = True
+                        print(f"[img] {e} — falling back to free keyless "
+                              f"images for the rest of this episode "
+                              f"(50 s between images, ~10 min for a full "
+                              f"episode). Claim free Quest Pollen at "
+                              f"enter.pollinations.ai to get the fast path "
+                              f"back.", flush=True)
+                        _pollinations_classic(prompt, seed, out)
                 else:
                     _pollinations_classic(prompt, seed, out)
                 return
@@ -624,6 +783,11 @@ def write_ass(words, path, group=3):
 # user rejected the giant-face talking portraits ("why so big
 # faces? show proper scenes").
 def render(story, wd, out):
+    global _KEYED_DEAD
+    # Fresh episode: retry the fast keyed image path first once. If it
+    # comes back 402/401, gen_image falls back to the free keyless
+    # endpoint for the rest of this episode (see _KEYED_DEAD).
+    _KEYED_DEAD = False
     ensure_assets()
     seed = abs(hash(story["title"])) % 100000
     voices = assign_voices(story.get("cast", {}))
