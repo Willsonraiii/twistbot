@@ -1,21 +1,28 @@
 """Media pipeline: dialogue video, not a narrated slideshow.
 
-Each beat is one character SPEAKING:
+Each beat is one character SPEAKING, shown as a PROPER SCENE:
   * the character gets their own expressive Edge TTS voice (free,
     no key), with a different pitch and rate per character, so no
     two speakers sound the same and nobody sounds flat;
-  * the speaker's tight headshot portrait fills the screen while
-    they talk in their own voice, with a SMOOTH slow drift only:
-    a slow Ken Burns zoom and a slow one-direction pan across the
-    beat, a tiny slow nod, a smooth punch zoom on "!" / "?" lines,
-    and a slide/scale-in when the speaker changes. NO mouth is
-    drawn: a drawn mouth was tried twice and
-    landed in the wrong place both times (on the chest, then above
-    the real lips / under the beak), so it was removed rather than
-    shipped broken. There is NO portrait box
-    pasted over the scene: each beat starts with a short
-    establishing shot of the scene (0.7 s, Ken Burns motion),
-    then cuts to the full-screen talking portrait;
+  * the MAIN VISUAL for the whole beat is the scene image itself,
+    full-screen 1080x1920: a WIDE SHOT of the story happening —
+    the characters visible IN the environment, doing the thing in
+    the line, the room / street / forest clearly visible. NO big
+    face: the old full-screen talking portrait filled the frame
+    with one giant close-up face and the user hated it ("why so
+    big faces? show proper scenes"), so it was removed on
+    2026-12-03. There is NO portrait box pasted over the scene
+    either — that was tried before and came back as a big black
+    box covering the scene. Speaker identity is carried by the
+    speaker-name chip, the name in colour in the captions, and the
+    distinct voice per character — no portrait overlay at all.
+    The scene moves with a SMOOTH slow drift only: a slow Ken
+    Burns zoom and a slow one-direction pan across the beat, a
+    tiny slow nod, a smooth punch zoom on "!" / "?" lines, and a
+    slide/scale-in when the speaker changes. NO mouth is drawn:
+    a drawn mouth was tried twice and landed in the wrong place
+    both times (on the chest, then above the real lips / under the
+    beak), so it was removed rather than shipped broken;
   * captions burn in the speaker's name in their colour.
 
 HONEST LIMITS (do not oversell this):
@@ -267,24 +274,25 @@ def gen_image(prompt, seed, out):
 
 
 def beat_prompt(story, b):
-    cast = "; ".join(f"{n}: {story['cast'][n]}" for n in b.get("cast", []) if n in story["cast"])
-    return f"{STYLE}. {b['scene']}." + (f" Characters: {cast}." if cast else "")
+    """Wide-shot scene prompt for one beat.
 
-
-def portrait_prompt(story, speaker):
-    """TIGHT headshot of one character, for the full-screen talking shot.
-
-    One portrait per character per episode (not per beat), so the
-    image cost stays at 10-12 scene images + 2-4 portraits.
-    The face must fill most of the frame and be centred, so the
-    talking shot is a proper close-up, not a small face in a wide
-    shot. A beaked character (the Owl) gets the same tight headshot.
+    The scene is the WHOLE visual for the beat, so it must be a
+    proper story scene, not a face: camera pulled back, the whole
+    location visible, the characters in it at full-body / three-
+    quarter size doing the action in the line. The framing line is
+    explicit because image models default to a close-up face
+    whenever a character is named — and a giant face filling the
+    frame is exactly what the user rejected. Cast descriptions
+    are repeated verbatim every beat so the same characters look
+    like the same people in every scene.
     """
-    desc = story["cast"].get(speaker, speaker)
-    return (f"{STYLE}. Extreme close-up headshot, face fills 80 percent "
-            f"of the frame, centred, facing straight at the camera, mouth "
-            f"closed, plain dark background, no other people, no body, "
-            f"no hands. Character: {speaker}, {desc}.")
+    cast = "; ".join(f"{n}: {story['cast'][n]}" for n in b.get("cast", []) if n in story["cast"])
+    framing = ("WIDE SHOT, full scene, camera pulled back: show the whole "
+               "location and the characters' full bodies inside it, "
+               "characters no taller than one third of the frame, the "
+               "environment clearly visible. NOT a close-up, NOT a "
+               "portrait, NO giant face, no face filling the frame.")
+    return f"{STYLE}. {framing} {b['scene']}." + (f" Characters: {cast}." if cast else "")
 
 
 def fit(path, owl=False):
@@ -326,19 +334,21 @@ def tts_one(text, voice, out, pitch_semi=0, rate_pct=0):
     return asyncio.run(_tts(text, voice, out, pitch_semi, rate_pct))
 
 
-# ---------- talking portrait: head bob + slow zoom, no drawn mouth ----------
-SCENE_DUR = 0.7  # establishing shot of the scene at the start of each beat
-
-
-# NOTE 2026-12-03: the drawn mouth is REMOVED, on purpose. Face detection
-# placed it ~100px above the real lips on Leo (eye-line + 0.95*eye-distance
-# is too high for these big-eyed cartoon faces), and a human mouth ellipse
-# under the Owl's beak looked like a floating pill in the feathers. Drawing
-# a fake mouth on top of a real mouth shows BOTH mouths, which looks worse
-# than no drawn mouth at all. Portraits now move with head bob + slow zoom
-# while the character speaks in their own voice. Do not re-add a drawn
-# mouth unless its position is verified frame-by-frame on a real render.
-# Same for motion: the portrait moves with a slow smooth drift only
+# ---------- scene beat: the scene IS the whole beat, no portrait ----------
+# NOTE 2026-12-03: the full-screen talking portrait is REMOVED. It filled
+# the frame with one giant close-up face and the user rejected it ("why so
+# big faces? show proper scenes"). The scene image is now the whole beat.
+# No portrait is generated at all, and there is NO inset portrait box —
+# that was tried before and came back as a big black box covering the
+# scene. Speaker identity is the name chip + coloured caption + voice.
+# NOTE 2026-12-03 (mouth): the drawn mouth is REMOVED, on purpose. Face
+# detection placed it ~100px above the real lips on Leo (eye-line +
+# 0.95*eye-distance is too high for these big-eyed cartoon faces), and a
+# human mouth ellipse under the Owl's beak looked like a floating pill in
+# the feathers. Drawing a fake mouth on top of a real mouth shows BOTH
+# mouths, which looks worse than no drawn mouth at all. Do not re-add a
+# drawn mouth unless its position is verified frame-by-frame on a real
+# render. Same for motion: the scene moves with a slow smooth drift only
 # (see _puppet_frame) — the old voice-synced bob shook the whole photo.
 
 def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
@@ -349,7 +359,7 @@ def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
     release), normalised to the 95th percentile. Loud = mouth open.
     This is NOT phoneme-perfect: it knows loudness, not letters.
     NOTE 2026-12-03: the envelope is used ONLY to pick the punch
-    moment in _render_talking_portrait — it no longer drives any
+    moment in _render_scene_beat — it no longer drives any
     per-frame motion, because the voice-synced bob made the whole
     photo shake.
     """
@@ -383,10 +393,10 @@ def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
 def _puppet_frame(big, t, duration, op, punch_t, intro_dir):
     """One frame of the 2D puppet animation, whole-image only.
 
-    No face coordinates are used anywhere here — the whole portrait
-    is tilted, scaled and shifted as one rigid puppet, so nothing
-    can land on the wrong part of a face the way the drawn mouth
-    did.
+    No face coordinates are used anywhere here — the whole scene
+    image is tilted, scaled and shifted as one rigid puppet, so
+    nothing can land on the wrong part of a face the way the drawn
+    mouth did.
 
     NOTE 2026-12-03 (shake fix): the first puppet version moved the
     whole photo every frame — tilt +/-2 deg oscillating, a 1.3 Hz
@@ -405,13 +415,13 @@ def _puppet_frame(big, t, duration, op, punch_t, intro_dir):
       * punch zoom: on "!" / "?" lines, a smooth raised-cosine
         bump of +4% over 1.0 s centred on the loudest moment
         (punch_t) — eases in and out, no snap;
-      * slide/scale-in: first 0.4 s, the portrait slides in ~30 px
+      * slide/scale-in: first 0.4 s, the scene slides in ~30 px
         from the side (direction alternates per beat) and settles
         from ~4% zoomed-in, so a speaker change is a transition,
         not a hard cut.
     `op` (per-frame voice energy) is deliberately NOT used for
     motion any more — it only picks the punch moment in
-    _render_talking_portrait. big is the portrait overscanned to
+    _render_scene_beat. big is the scene image overscanned to
     1200x2133, so the drift and zoom never expose a black edge.
     """
     # Progress across the beat, 0..1, monotonic.
@@ -448,22 +458,24 @@ def _puppet_frame(big, t, duration, op, punch_t, intro_dir):
                          resample=Image.BICUBIC, fillcolor=(0, 0, 0))
 
 
-def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4,
-                           fps=25, punch=False, intro_dir=1):
-    """Render the speaker's portrait FULL-SCREEN (1080x1920) talking.
+def _render_scene_beat(scene_path, mp3_path, duration, speaker, out_mp4,
+                       fps=25, punch=False, intro_dir=1):
+    """Render one beat as a FULL-SCREEN SCENE (1080x1920).
 
-    portrait_path must already be fitted to 1080x1920. NO mouth is
-    drawn: a drawn mouth was tried twice and both times landed in
-    the wrong place (first on the chest, then ~100px above the real
-    lips on Leo, and as a floating pill under the Owl's beak). The
-    shot moves with a slow smooth drift instead — see _puppet_frame:
-    slow zoom + one-direction pan, a tiny slow nod, a smooth punch
-    zoom on "!" / "?" lines (punch=True), and a slide/scale-in
-    (intro_dir +1/-1, alternating per beat). There is deliberately
-    NO inset box and NO overlay on a scene: this clip is the whole
-    frame.
+    scene_path must already be fitted to 1080x1920. The scene is the
+    whole visual for the beat — a wide shot of the story happening,
+    characters in the environment — with NO portrait anywhere: no
+    full-screen talking headshot (removed 2026-12-03, the user
+    rejected the giant faces), no inset portrait box (that came
+    back as a big black box covering the scene). The speaker is
+    identified by the name chip, the coloured caption and their
+    voice. NO mouth is drawn. The shot moves with a slow smooth
+    drift — see _puppet_frame: slow zoom + one-direction pan, a
+    tiny slow nod, a smooth punch zoom on "!" / "?" lines
+    (punch=True), and a slide/scale-in (intro_dir +1/-1,
+    alternating per beat).
     """
-    img = Image.open(portrait_path).convert("RGB")
+    img = Image.open(scene_path).convert("RGB")
     if img.size != (W, H):
         r = max(W / img.width, H / img.height)
         img = img.resize((math.ceil(img.width * r), math.ceil(img.height * r)), Image.LANCZOS)
@@ -503,7 +515,7 @@ def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4
         proc.stdin.close()
         proc.wait()
     if proc.returncode != 0:
-        raise RuntimeError("talking portrait ffmpeg failed")
+        raise RuntimeError("scene beat ffmpeg failed")
 
 
 # ---------- captions (word highlight + speaker name in their colour) ----------
@@ -564,38 +576,17 @@ def write_ass(words, path, group=3):
     open(path, "w", encoding="utf-8").write(hdr + "\n".join(lines) + "\n")
 
 
-def zoom(i, N):
-    """Ken Burns for the 0.7 s scene shot, pan direction alternating
-    per beat so no two scenes move the same way. Every variant has
-    both a zoom drift and a slow horizontal pan (left on even beats,
-    right on odd beats, reversing with k)."""
-    k = i % 4
-    if k == 0:  # zoom in, pan right
-        return f"z='1+0.15*on/{N}':x='(iw-iw/zoom)*on/{N}':y='ih/2-(ih/zoom/2)'"
-    if k == 1:  # zoom out, pan left
-        return f"z='1.15-0.15*on/{N}':x='(iw-iw/zoom)*(1-on/{N})':y='ih/2-(ih/zoom/2)'"
-    if k == 2:  # pan right at fixed zoom
-        return f"z='1.18':x='(iw-iw/zoom)*on/{N}':y='ih/2-(ih/zoom/2)'"
-    # pan left at fixed zoom
-    return f"z='1.18':x='(iw-iw/zoom)*(1-on/{N})':y='ih/2-(ih/zoom/2)'"
-
-
-# ---------- main render ----------
+# ---------- main render: SCENE-FIRST ----------
+# Each beat is ONE clip: the scene image, full-screen, for the whole
+# beat, with the speaker's voice over it. No portrait is generated,
+# no establishing shot is cut in front of it, and the voice starts
+# at the beat start (no delay). Scene-first since 2026-12-03: the
+# user rejected the giant-face talking portraits ("why so big
+# faces? show proper scenes").
 def render(story, wd, out):
     ensure_assets()
     seed = abs(hash(story["title"])) % 100000
     voices = assign_voices(story.get("cast", {}))
-    # One tight headshot per character (not per beat): 2-4 images.
-    # Each portrait is fitted to 1080x1920 once (cached per character).
-    portraits = {}
-    for j, name in enumerate(sorted(story.get("cast", {}))):
-        ppath = f"{wd}/portrait-{j}.jpg"
-        try:
-            gen_image(portrait_prompt(story, name), seed + 1000 + j, ppath)
-            fit(ppath)
-        except Exception:
-            ppath = None  # fall back to the scene image for this speaker
-        portraits[name] = ppath
     clips, wavs, words_all, sfx, t0 = [], [], [], [], 0.0
     for i, b in enumerate(story["beats"]):
         speaker = b.get("speaker") or "Owl"
@@ -611,36 +602,26 @@ def render(story, wd, out):
         if not w:  # fallback: spread words evenly
             toks = line.split()
             w = [(vd * k / len(toks), vd * (k + 1) / len(toks), tk) for k, tk in enumerate(toks)]
-        # Words start when the portrait starts (after the scene shot).
-        words_all += [(t0 + SCENE_DUR + s, t0 + SCENE_DUR + e, tx, speaker) for s, e, tx in w]
-        # Voice starts with the portrait: delay the audio by the scene shot.
+        # Voice and captions start at the beat start — the scene is
+        # the whole beat, nothing plays before it.
+        words_all += [(t0 + s, t0 + e, tx, speaker) for s, e, tx in w]
         run(["ffmpeg", "-y", "-i", mp3, "-af",
-             f"adelay={int(SCENE_DUR * 1000)}|{int(SCENE_DUR * 1000)},apad=whole_dur={SCENE_DUR + d}",
+             f"apad=whole_dur={d}",
              "-ar", "44100", "-ac", "1", f"{wd}/{i}.wav"])
-        # Establishing shot of the scene (0.7 s, Ken Burns, no portrait
-        # on top of it — the scene and the portrait never overlap).
-        n_scene = max(1, int(SCENE_DUR * 30))
-        run(["ffmpeg", "-y", "-i", img, "-vf",
-             f"scale=1458:2592,zoompan={zoom(i, n_scene)}:d={n_scene}:s=1080x1920:fps=30,"
-             f"fade=t=in:st=0:d=0.1,fade=t=out:st={SCENE_DUR - 0.1:.2f}:d=0.1",
-             "-t", f"{SCENE_DUR:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-             "-threads", str(T), "-pix_fmt", "yuv420p", f"{wd}/{i}-scene.mp4"])
-        # Full-screen talking portrait. If the portrait failed, the
-        # scene image itself is the portrait source; no mouth is
-        # drawn on it either.
-        ppath = portraits.get(speaker) or img
-        talk_mp4 = f"{wd}/{i}-talk.mp4"
-        _render_talking_portrait(ppath, mp3, d, speaker, talk_mp4,
-                                 punch=line.rstrip().endswith(("!", "?")),
-                                 intro_dir=1 if i % 2 == 0 else -1)
-        clips.append(f"{wd}/{i}-scene.mp4")
-        clips.append(talk_mp4)
+        # The scene, full-screen, for the whole beat. Speaker is
+        # identified by the name chip + coloured caption + voice —
+        # no portrait anywhere, no mouth drawn.
+        beat_mp4 = f"{wd}/{i}-scene.mp4"
+        _render_scene_beat(img, mp3, d, speaker, beat_mp4,
+                           punch=line.rstrip().endswith(("!", "?")),
+                           intro_dir=1 if i % 2 == 0 else -1)
+        clips.append(beat_mp4)
         wavs.append(f"{wd}/{i}.wav")
         if b.get("sfx", "none") != "none" and os.path.exists(f"{A}/sfx/{b['sfx']}.wav"):
             sfx.append((f"{A}/sfx/{b['sfx']}.wav", int((t0 + 0.1) * 1000)))
         os.remove(img)
         os.remove(mp3)
-        t0 += SCENE_DUR + d
+        t0 += d
     open(f"{wd}/vl.txt", "w").write("".join(f"file '{c}'\n" for c in clips))
     open(f"{wd}/al.txt", "w").write("".join(f"file '{a}'\n" for a in wavs))
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", f"{wd}/vl.txt", "-c", "copy", f"{wd}/video.mp4"])
