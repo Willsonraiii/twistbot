@@ -2,6 +2,9 @@
 settings.env
 *.env
 
+# Downloaded free music bed (never commit the mp3)
+assets/music/*.mp3
+
 # Local runtime data
 data/*
 !data/.gitkeep

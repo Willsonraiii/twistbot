@@ -4,6 +4,9 @@ The characters TALK to each other. There is no narrator and no
 storyteller voice-over: every beat is one character speaking a line
 of dialogue, and the Owl Detective is a character who speaks, not
 a narrator. Writes several options, scores them, keeps the best.
+Stories are for ALL AGES (small kids to older people): bright, warm,
+gentle mischief, layered so a kid follows the mystery and an adult
+still enjoys the twist.
 """
 import os, json, time, requests
 
@@ -80,8 +83,18 @@ def gem(prompt, temp=1.0):
     raise RuntimeError(f"Gemini failed: {last}")
 
 
-def gen_prompt(fmt, past):
+def gen_prompt(fmt, past, sharpen=False):
     past_txt = "\n".join(f"- {p}" for p in past[:40]) or "- (none yet)"
+    sharpen_txt = ""
+    if sharpen:
+        sharpen_txt = """
+SHARPEN THIS STORY: the last version was too gentle — the twist was soft
+and there were no real stakes. Make the twist SHARPER (a bigger surprise
+that still plays fair with the clue), raise the STAKES (someone is about
+to be blamed for something they did not do, or something precious is about
+to be lost), and make the fake-out stronger. Keep it all-ages and gentle —
+raise the tension, not the darkness.
+"""
     return f"""You write 45-second vertical video scripts for the YouTube Shorts channel "Twist & Truth":
 original mystery stories with a moral ending, for ALL AGES worldwide (not kids-targeted).
 This is DIALOGUE ONLY. There is NO narrator and NO storyteller. Every beat is one character
@@ -89,28 +102,50 @@ speaking to another character. The Owl Detective is a character who speaks, not 
 Episode format: {fmt}
 Do NOT repeat or resemble these past stories:
 {past_txt}
-
+{sharpen_txt}
 Write {OPTIONS} DIFFERENT story options. Rules for each:
+- ALL AGES, small kids to older people: bright, warm and cosy, never dark,
+  scary, violent or horror. Gentle mischief only — a missing apple, a
+  switched painting, a prank that backfires — never anything violent, no
+  death, no crime beyond a prank. The mystery is LAYERED so both ages enjoy
+  it: a small kid must be able to follow it (one clear suspect, one clear
+  visible clue, simple words, reactions they can read), AND an older viewer
+  must still enjoy it (the twist must be genuinely clever, not babyish).
+  The moral is simple and warm.
 - Totally original. No retelling of famous fables or known stories.
-- ENGAGING, not flat: beat 1 is a SHOCKING line of dialogue in the first 2 seconds
-  (a gasp, an accusation, a impossible claim) — no setup, no "once upon a time",
-  no describing the scene in words. Short punchy lines. A new tension, reaction
-  or reveal every 1-2 beats. Characters REACT to each other — surprise, doubt,
-  laughter, fear — they do not just state facts one after another.
+- REAL MYSTERY STRUCTURE — every story must have all of it:
+  * Beat 1 is a SHOCKING line of dialogue in the first 2 seconds — a gasp,
+    an accusation, an impossible claim — and it MUST end with "!" or "?".
+    No setup, no "once upon a time", no describing the scene in words.
+  * By beat 3 there is ONE clear suspect AND one fair visible clue (an
+    object anyone can see in the picture). The clue is named in the visual
+    of the beat where it appears, so the viewer can spot it too.
+  * The middle beats build a FAKE-OUT: real evidence that points the WRONG
+    way, so the viewer is sure they know who did it — and is wrong.
+  * The REAL twist reframes everything in ONE line: the thing that looked
+    bad was innocent, or the innocent-looking thing was the trick.
+  * The Owl Detective appears by beat 3 and ACTIVELY INVESTIGATES: he asks
+    a sharp question, points at the clue, examines something. He NEVER just
+    arrives at the end to deliver the moral — he earns the reveal.
+  * Short punchy lines. A new tension, reaction or reveal every 1-2 beats.
+    Characters REACT to each other — surprise, doubt, laughter, fear —
+    they do not just state facts one after another.
 - 10 to 12 beats. Each beat = ONE character speaking ONE line of 5 to 16 words,
   simple clear English. At least 3 beats must end with "!" or "?" so the delivery
   has energy. Use natural pauses: a short line, then a reaction, not long speeches.
-- A fake-out twist first, then the REAL twist. Plant one fair visual clue early
-  and pay it off in dialogue.
 - Second-to-last beat: the Owl speaks the moral as dialogue, in his own voice
   (for example "Owl: So the real thief was greed all along!"). Last beat: a
   character asks viewers a question ("What would YOU have done?").
 - Total dialogue 90 to 120 words.
 - Safe for all ages: no gore, violence, sexual content, real people, brands, politics or religion. Suspense, not horror.
 - Cast: the Owl Detective plus 2 to 3 other characters (2-4 total). In "cast",
-  give each a fixed visual description (age, clothing colors, hair, one distinctive
-  feature). Every "speaker" must be a name in "cast". At least 2 different
-  characters must speak in the episode.
+  give each a fixed visual description that NEVER changes between beats:
+  age + gender in plain words (old man, young woman, little boy), hair
+  style + colour, glasses (wears them / does NOT wear them — say it
+  explicitly), top + its colour, one distinctive feature. Example: "old
+  man, grey hair, green vest, NO glasses, brown trousers". Every "speaker"
+  must be a name in "cast". At least 2 different characters must speak in
+  the episode.
 - "scene" = the SETTING of the shot: where it takes place and the mood
   (a grand museum hall at night, a cosy bakery at dawn). Do not put text in the image.
 - "visual" = what is ON SCREEN during that exact line — a concrete, filmable
@@ -247,28 +282,57 @@ def valid(s):
             return False
         if lively < 2:
             return False
+        # NEW stories must hook in beat 1 and bring the Owl in early to
+        # investigate: a story where the Owl only shows up at the end to
+        # deliver the moral is the gentle, unengaging shape the user
+        # rejected on 2026-12-03. Fully-legacy stories (every beat
+        # converted from old narration) are exempt — they are all Owl
+        # already, and must still render instead of crashing.
+        if legacy != len(b):
+            if not _beat_text(b[0]).rstrip().endswith(("!", "?")):
+                return False
+            if not any(_beat_speaker(s, x) == "Owl" for x in b[:3]):
+                return False
         return bool(s.get("title")) and bool(s.get("twist"))
     except Exception:
         return False
 
 
+def _try_round(fmt, past, sharpen, best, best_score):
+    """One generate+score round. Returns (best, best_score) updated."""
+    stories = [s for s in _stories_from(gem(gen_prompt(fmt, past, sharpen))) if valid(s)]
+    if not stories:
+        return best, best_score
+    try:
+        scores = {x["i"]: float(x["total"]) for x in _scores_from(gem(score_prompt(stories), 0.2)) if isinstance(x, dict) and "i" in x and "total" in x}
+    except Exception:
+        scores = {}
+    for i, s in enumerate(stories):
+        sc = scores.get(i, 5.0)
+        if sc > best_score:
+            best, best_score = s, sc
+    return best, best_score
+
+
 def make_story(fmt, past):
-    """Returns (story, score). Tries up to 2 rounds, keeps the best story seen."""
+    """Returns (story, score). Tries up to 2 rounds, keeps the best story seen.
+
+    The MIN_SCORE gate is enforced for real: if the best story after 2
+    rounds is still below MIN_SCORE, ONE extra round is generated with a
+    "sharpen" prompt (sharper twist, higher stakes) and the better story
+    wins. A low score is never silently accepted when a sharper version
+    can be tried. The best story is still returned even if it stays below
+    the bar (the bot must keep producing episodes) — but the low score is
+    logged, so a weak story is visible instead of quiet.
+    """
     best, best_score = None, -1.0
     for _ in range(2):
-        stories = [s for s in _stories_from(gem(gen_prompt(fmt, past))) if valid(s)]
-        if not stories:
-            continue
-        try:
-            scores = {x["i"]: float(x["total"]) for x in _scores_from(gem(score_prompt(stories), 0.2)) if isinstance(x, dict) and "i" in x and "total" in x}
-        except Exception:
-            scores = {}
-        for i, s in enumerate(stories):
-            sc = scores.get(i, 5.0)
-            if sc > best_score:
-                best, best_score = s, sc
+        best, best_score = _try_round(fmt, past, False, best, best_score)
         if best_score >= MIN_SCORE:
             break
+    if best is not None and best_score < MIN_SCORE:
+        print(f"[story] best score {best_score:.1f} < {MIN_SCORE} — one sharpen retry", flush=True)
+        best, best_score = _try_round(fmt, past, True, best, best_score)
     if best is None:
         raise RuntimeError("No valid story produced")
     best["format"] = fmt

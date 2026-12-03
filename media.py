@@ -29,7 +29,11 @@ Each beat is one character SPEAKING, shown as a PROPER SCENE:
     The scene moves with a SMOOTH slow drift only: a slow Ken
     Burns zoom and a slow one-direction pan across the beat, a
     tiny slow nod, a smooth punch zoom on "!" / "?" lines, and a
-    slide/scale-in when the speaker changes. NO mouth is drawn:
+    slide/scale-in when the speaker changes — plus ONE hard mid-beat
+    cut to a punch-in close-up of the same scene, so the picture
+    changes inside the beat instead of sitting still for 3-4 s.
+    A free mystery music bed plays under the whole episode, mixed
+    low under the voices. NO mouth is drawn:
     a drawn mouth was tried twice and landed in the wrong place
     both times (on the chest, then above the real lips / under the
     beak), so it was removed rather than shipped broken;
@@ -46,7 +50,11 @@ HONEST LIMITS (do not oversell this):
   * This is NOT true generated video clips. Free tools cannot
     generate a moving video per beat. What moves is a slow smooth
     drift (zoom + pan), a tiny nod, a smooth punch zoom and a
-    slide-in, plus the scene zoom/pan. The earlier version's
+    slide-in, plus ONE mid-beat cut to a punch-in close-up of the
+    SAME scene image — the cut is a reframing, not a second
+    generated shot (a generated second shot per beat would double
+    the Pollen cost and double the ~10 min keyless-fallback time
+    while the Pollen balance is empty). The earlier version's
     tilt/sway/voice-bob made the whole photo shake, so it was
     removed on 2026-12-03 — see _puppet_frame.
   * No gTTS anywhere: it is the flattest free voice and is only
@@ -74,7 +82,7 @@ HONEST LIMITS (do not oversell this):
     free Gemini keys have limit 0 for image models (429 that
     never clears).
 """
-import os, glob, random, asyncio, subprocess, base64, io, math, shutil, time, hashlib
+import os, asyncio, subprocess, base64, math, shutil, time, hashlib
 import requests
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
@@ -108,8 +116,10 @@ VOICE_OWL = os.environ.get("VOICE_OWL", "en-GB-RyanNeural")
 RATE = os.environ.get("VOICE_RATE", "+8%")
 STYLE = os.environ.get(
     "ART_STYLE",
-    "illustrated storybook art, cinematic lighting, rich detail, painterly, moody colors, "
-    "vertical 9:16 composition, no text, no watermark")
+    "bright warm clear illustrated storybook art, warm golden light, cosy "
+    "and friendly, expressive cute characters with clearly readable faces, "
+    "rich detail, painterly, vertical 9:16 composition, never dark, scary, "
+    "creepy, horror or violent, no text, no watermark")
 W, H = 1080, 1920
 MIN_BEAT, GAP = 2.2, 0.25
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -196,6 +206,42 @@ def dur(p):
 
 
 # ---------- default sound effects and music (synthesized, so it works on day one) ----------
+# Music bed: "Mystery Quirky" by leberch — Pixabay License (free for
+# personal and commercial use, no attribution required), 2:25, playful
+# detective pizzicato, bright and light, never scary. Direct CDN link,
+# no key, no account, no payment. Downloaded ONCE on first render and
+# cached in assets/music/ — the mp3 is gitignored and never committed.
+# If the download fails (offline, link moved), the episode still renders
+# WITHOUT music and logs it clearly — music must never hard-fail an
+# episode. Override the URL with MUSIC_BED_URL if the link ever dies.
+MUSIC_URL = os.environ.get(
+    "MUSIC_BED_URL",
+    "https://cdn.pixabay.com/audio/2025/06/06/audio_bc99d5aabf.mp3")
+MUSIC_FILE = "mystery-bed.mp3"
+
+
+def ensure_music():
+    """Download the free music bed once, cache it, return its path or None.
+
+    Returns None (and logs) if the download fails — the render then
+    goes ahead with voices only. Never raises.
+    """
+    os.makedirs(f"{A}/music", exist_ok=True)
+    path = f"{A}/music/{MUSIC_FILE}"
+    if os.path.exists(path) and os.path.getsize(path) > 100000:
+        return path
+    try:
+        r = requests.get(MUSIC_URL, timeout=60)
+        if r.status_code != 200 or len(r.content) < 100000:
+            raise RuntimeError(f"status {r.status_code}, {len(r.content)} bytes")
+        open(path, "wb").write(r.content)
+        print(f"[music] downloaded free bed ({len(r.content) // 1024} KB)", flush=True)
+        return path
+    except Exception as e:
+        print(f"[music] bed download failed ({e}) — rendering WITHOUT music", flush=True)
+        return None
+
+
 def ensure_assets():
     os.makedirs(f"{A}/sfx", exist_ok=True)
     os.makedirs(f"{A}/music", exist_ok=True)
@@ -216,10 +262,11 @@ def ensure_assets():
         out = f"{A}/sfx/{name}.wav"
         if not os.path.exists(out):
             run(["ffmpeg", "-y"] + inp + ["-af", af, "-ar", "44100", "-ac", "1", out])
-    if not glob.glob(f"{A}/music/*"):
-        run(["ffmpeg", "-y", "-f", "lavfi", "-i",
-             "aevalsrc=0.5*sin(2*PI*110*t)+0.35*sin(2*PI*164.8*t)+0.25*sin(2*PI*220*t)*(0.6+0.4*sin(2*PI*0.2*t)):d=60:s=44100",
-             "-af", "lowpass=f=500,volume=0.3", f"{A}/music/drone.wav"])
+    # NOTE 2026-12-03: the old synthesized drone bed is GONE. It was a low
+    # chord drone at volume 0.12 — so quiet the user heard no music at all
+    # ("no music, voices only"). The bed is now a real free track, see
+    # ensure_music() above; if its download fails the episode renders
+    # without music instead of with an inaudible drone.
 
 
 # ---------- images ----------
@@ -480,12 +527,30 @@ def beat_prompt(story, b):
         # Old beat with no visual field: derive one from the line +
         # scene so the image still shows what is being said.
         visual = f"{speaker} in the scene, acting out this line: \"{line}\". {b.get('scene', '')}".strip()
-    cast = "; ".join(f"{n}: {story['cast'][n]}" for n in b.get("cast", []) if n in story["cast"])
+    cast_parts = []
+    for n in b.get("cast", []):
+        if n not in story["cast"]:
+            continue
+        desc = story["cast"][n]
+        if n == "Owl" and "bird" not in desc.lower():
+            # The keyless fallback endpoint humanises "Owl" into a man in
+            # a brown coat with glasses (seen in a 2026-12-03 test render:
+            # the Owl came out as a young man). Say it is a bird, twice,
+            # in the cast line itself — the fallback prompt puts the cast
+            # first, so this is what the model weights most. Harmless on
+            # the keyed path, which already casts the Owl correctly.
+            desc = "a wise owl bird detective (an animal bird, NOT a human), " + desc
+        cast_parts.append(f"{n}: {desc}")
+    cast = "; ".join(cast_parts)
     framing = ("WIDE SHOT, full scene, camera pulled back: show the whole "
                "location and the characters' full bodies inside it, "
                "characters no taller than one third of the frame, the "
                "environment clearly visible. NOT a close-up, NOT a "
                "portrait, NO giant face, no face filling the frame. "
+               "Keep every character EXACTLY as described — same hair, "
+               "same glasses or no glasses, same clothes and colours in "
+               "every shot; do not add or remove glasses, hats or "
+               "clothing, do not change anyone's hair or outfit. "
                "NO text, NO words, NO letters anywhere in the image — "
                "the spoken line is heard in the voice, never written "
                "on screen.")
@@ -589,7 +654,7 @@ def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
 
 
 
-def _puppet_frame(big, t, duration, op, punch_t, intro_dir):
+def _puppet_frame(big, t, duration, op, punch_t, intro_dir, cut_at=None):
     """One frame of the 2D puppet animation, whole-image only.
 
     No face coordinates are used anywhere here — the whole scene
@@ -622,16 +687,36 @@ def _puppet_frame(big, t, duration, op, punch_t, intro_dir):
     motion any more — it only picks the punch moment in
     _render_scene_beat. big is the scene image overscanned to
     1200x2133, so the drift and zoom never expose a black edge.
+
+    NOTE 2026-12-03 (mid-beat cut): a beat used to be ONE still
+    picture for 3-4 s with only the slow drift, and the user called
+    the episodes unengaging. Now every beat cuts ONCE mid-beat
+    (cut_at, ~55% through): the second shot is a punch-in close-up
+    of the SAME scene image — scale jumps to ~1.28 and drifts to
+    ~1.36, panning the other way — so the picture visibly changes
+    inside the beat without generating a second image (a generated
+    second shot would double the Pollen cost and double the ~10 min
+    keyless-fallback time while the Pollen balance is empty). It is
+    a hard cut between two smooth, monotonic moves, not a shake:
+    nothing oscillates on either side of the cut.
     """
     # Progress across the beat, 0..1, monotonic.
     u = min(max(t / max(duration, 0.01), 0.0), 1.0)
-    # Slow drift zoom: 1.00 -> 1.05, linear.
-    scale = 1.0 + 0.05 * u
-    # Slow pan: one direction per beat, ~24 px total, linear.
-    tx = 24.0 * (u - 0.5) * intro_dir
-    ty = 0.0
-    # Tiny slow nod: one gentle cycle per beat, <=0.4 deg.
-    ang = 0.4 * math.sin(2 * math.pi * u)
+    if cut_at is not None and t >= cut_at:
+        # Second shot: punch-in close-up of the same scene.
+        u2 = min(max((t - cut_at) / max(duration - cut_at, 0.01), 0.0), 1.0)
+        scale = 1.28 + 0.08 * u2
+        tx = -24.0 * (u2 - 0.5) * intro_dir
+        ty = -30.0 * u2
+        ang = 0.4 * math.sin(2 * math.pi * u2)
+    else:
+        # Slow drift zoom: 1.00 -> 1.05, linear.
+        scale = 1.0 + 0.05 * u
+        # Slow pan: one direction per beat, ~24 px total, linear.
+        tx = 24.0 * (u - 0.5) * intro_dir
+        ty = 0.0
+        # Tiny slow nod: one gentle cycle per beat, <=0.4 deg.
+        ang = 0.4 * math.sin(2 * math.pi * u)
     th = math.radians(ang)
     # Punch zoom: smooth raised-cosine bump, 1.0 s wide, +4%.
     if punch_t is not None:
@@ -645,7 +730,7 @@ def _puppet_frame(big, t, duration, op, punch_t, intro_dir):
         ease = 1.0 - (1.0 - e) ** 3
         tx += intro_dir * 30.0 * (1.0 - ease)
         scale *= 1.0 + 0.04 * (1.0 - ease)
-    scale = min(max(scale, 0.98), 1.12)
+    scale = min(max(scale, 0.98), 1.45)
     # Affine: output pixel (x, y) maps to source pixel
     # (a*x + b*y + c, d*x + e*y + f), centre (600, 1066.5) of big.
     co, si = math.cos(th), math.sin(th)
@@ -672,7 +757,8 @@ def _render_scene_beat(scene_path, mp3_path, duration, speaker, out_mp4,
     drift — see _puppet_frame: slow zoom + one-direction pan, a
     tiny slow nod, a smooth punch zoom on "!" / "?" lines
     (punch=True), and a slide/scale-in (intro_dir +1/-1,
-    alternating per beat).
+    alternating per beat) — plus one hard mid-beat cut to a
+    punch-in close-up of the same scene.
     """
     img = Image.open(scene_path).convert("RGB")
     if img.size != (W, H):
@@ -695,6 +781,12 @@ def _render_scene_beat(scene_path, mp3_path, duration, speaker, out_mp4,
     if punch:
         lo, hi = n_frames // 4, max(n_frames // 4 + 1, (3 * n_frames) // 4)
         punch_t = float(int(np.argmax(openness[lo:hi])) + lo) / fps
+    # Mid-beat cut: one hard cut ~55% through the beat to a punch-in
+    # close-up of the same scene, so the picture changes inside the
+    # beat instead of sitting still for 3-4 s. Both shots must be at
+    # least ~0.9 s or the cut reads as flicker — with MIN_BEAT 2.2 s
+    # that is always true.
+    cut_at = 0.55 * duration if duration - 0.55 * duration >= 0.9 else None
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0",
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
@@ -703,7 +795,7 @@ def _render_scene_beat(scene_path, mp3_path, duration, speaker, out_mp4,
     try:
         for i in range(n_frames):
             op = float(openness[i])
-            frame = _puppet_frame(big, i / fps, duration, op, punch_t, intro_dir)
+            frame = _puppet_frame(big, i / fps, duration, op, punch_t, intro_dir, cut_at)
             d = ImageDraw.Draw(frame)
             # Speaker name chip, in the speaker's colour.
             nw = d.textlength(speaker, font=font_name)
@@ -831,15 +923,31 @@ def render(story, wd, out):
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", f"{wd}/vl.txt", "-c", "copy", f"{wd}/video.mp4"])
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", f"{wd}/al.txt", "-c", "copy", f"{wd}/voice.wav"])
     write_ass(words_all, f"{wd}/cap.ass")
-    music = random.choice(glob.glob(f"{A}/music/*"))
-    cmd = ["ffmpeg", "-y", "-i", f"{wd}/video.mp4", "-i", f"{wd}/voice.wav", "-stream_loop", "-1", "-i", music]
-    flt = f"[1:a]volume=1.0[v];[2:a]volume=0.12,afade=t=out:st={t0 - 2:.2f}:d=2[m];"
-    labels = "[v][m]"
+    # Free music bed, downloaded once and cached (see ensure_music).
+    # If the download failed, the episode still renders — voices only —
+    # instead of failing over music.
+    music = ensure_music()
+    cmd = ["ffmpeg", "-y", "-i", f"{wd}/video.mp4", "-i", f"{wd}/voice.wav"]
+    flt = "[1:a]volume=1.0[v];"
+    labels = "[v]"
+    n_audio = 1  # voice
+    next_in = 2  # next ffmpeg input index
+    if music:
+        cmd += ["-stream_loop", "-1", "-i", music]
+        # Bed sits ~-20 dB under the voice (volume 0.12), fades out in
+        # the last second.
+        flt += f"[2:a]volume=0.12,afade=t=out:st={t0 - 1:.2f}:d=1[m];"
+        labels += "[m]"
+        n_audio += 1
+        next_in = 3
+    else:
+        print("[music] no bed — voices only", flush=True)
     for k, (f, ms) in enumerate(sfx):
         cmd += ["-i", f]
-        flt += f"[{3 + k}:a]adelay={ms}|{ms},volume=0.8[s{k}];"
+        flt += f"[{next_in + k}:a]adelay={ms}|{ms},volume=0.8[s{k}];"
         labels += f"[s{k}]"
-    flt += f"{labels}amix=inputs={2 + len(sfx)}:duration=first:normalize=0,alimiter=limit=0.95[a]"
+        n_audio += 1
+    flt += f"{labels}amix=inputs={n_audio}:duration=first:normalize=0,alimiter=limit=0.95[a]"
     cmd += ["-filter_complex", flt, "-vf", "ass=cap.ass", "-map", "0:v", "-map", "[a]", "-t", f"{t0:.2f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", str(T), "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out]
