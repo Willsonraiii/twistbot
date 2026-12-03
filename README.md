@@ -2,8 +2,11 @@
 
 Makes 45-second mystery-with-a-moral Shorts, sends them to you on Telegram, uploads the approved ones to YouTube.
 
-**Flow:** Gemini writes 3 stories -> best one chosen -> AI image per beat -> neural voice -> word-highlight captions,
-sound effects and music -> Telegram Approve/Reject -> scheduled YouTube upload.
+**Flow:** Gemini writes 3 dialogue stories -> best one chosen -> AI scene image per beat + one portrait per character -> each character speaks in their own expressive voice, mouth moving with their words -> speaker-coloured captions, sound effects and music -> Telegram Approve/Reject -> scheduled YouTube upload.
+
+**Dialogue, not narration:** there is no narrator or storyteller. Every beat is one character speaking a short, punchy line of dialogue to another character — the Owl Detective speaks too, he does not narrate. Stories open with a shocking line in the first 2 seconds, with a reaction or reveal every 1-2 beats, a fake-out twist then the real twist, and the moral spoken as dialogue by the Owl. Each character has a distinct free Edge TTS voice with its own pitch and rate (no gTTS — it is too flat for main characters), so nobody sounds robotic. See `story.py` and `media.py` for the exact rules.
+
+**Honest limits:** the mouth is a loudness-driven flap, NOT phoneme-perfect lip-sync — it opens with the voice loudness, it does not know which letter is being said. This is NOT true generated video clips: free tools cannot generate a moving video per beat. What moves is the mouth, a small head bob, and the scene zoom/pan.
 
 ## 1. Get the keys (free)
 - **Gemini:** aistudio.google.com -> Get API key.
@@ -44,7 +47,7 @@ No Docker on the VPS? Use the "own machine" steps above and keep it running with
 ## 4. Settings (.env)
 - `UPLOAD_HOURS=11,17,21` upload slots (server local time). `GEN_PER_DAY=4` videos made per day. `QUEUE_MAX=8` max waiting.
 - `MIN_STORY_SCORE=7.5` quality bar. `THREADS=1` raise on stronger machines.
-- `VOICE_NARRATOR`, `VOICE_OWL`, `VOICE_RATE` change voices and speed. `ART_STYLE` changes the look of every image.
+- `VOICE_OWL` changes the Owl's voice. There is no narrator voice any more — every other character gets a distinct expressive Edge voice automatically from the pool in `media.py` (deterministic by character name, so the same character always sounds the same). `VOICE_RATE` is no longer used for dialogue; each voice has its own pitch/rate in that pool. `ART_STYLE` changes the look of every image.
 - `IMAGE_PROVIDERS=pollinations,gemini` tried in order. `MARK_SYNTHETIC=true` marks uploads as AI-generated.
 
 ## 5. Make it better
