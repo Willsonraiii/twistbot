@@ -1,5 +1,5 @@
 """Media pipeline: AI images + neural voice + word-highlight captions + sfx + music -> 1080x1920 mp4."""
-import os, glob, random, asyncio, subprocess, base64, io, math, shutil
+import os, glob, random, asyncio, subprocess, base64, io, math, shutil, time
 import requests
 from PIL import Image
 
@@ -7,7 +7,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 A = os.environ.get("ASSETS_DIR", os.path.join(HERE, "assets"))
 T = int(os.environ.get("THREADS", "1"))
 GEM = os.environ.get("GEMINI_API_KEY", "")
-PROVIDERS = [p.strip() for p in os.environ.get("IMAGE_PROVIDERS", "pollinations,gemini").split(",") if p.strip()]
+PROVIDERS = [p.strip() for p in os.environ.get("IMAGE_PROVIDERS", "pollinations").split(",") if p.strip()]
+POLL_KEY = os.environ.get("POLLINATIONS_API_KEY", "").strip()
+POLL_MODEL = os.environ.get("POLLINATIONS_IMAGE_MODEL", "flux")
+# Classic (keyless) Pollinations allows 1 image at a time, >=45s apart per IP.
+# With a key, gen.pollinations.ai has no such per-IP wait.
+_LAST_POLL = 0.0
 GEM_IMGS = [x for x in [os.environ.get("GEMINI_IMAGE_MODEL", "")] + ["gemini-3.1-flash-image", "gemini-2.5-flash-image"] if x]
 VOICE_NAR = os.environ.get("VOICE_NARRATOR", "en-US-GuyNeural")
 VOICE_OWL = os.environ.get("VOICE_OWL", "en-GB-RyanNeural")
@@ -60,20 +65,78 @@ def ensure_assets():
 
 
 # ---------- images ----------
+def _pollinations_keyed(prompt, seed, out):
+    """Authenticated image via gen.pollinations.ai. Needs a free sk_ key.
+
+    Flux is the free model: ~0.002 Pollen per image, paid from free Quest
+    Pollen (0.25 Pollen for creating your first key, more quests in the
+    dashboard). No 45-second per-IP wait on this endpoint.
+    """
+    from urllib.parse import quote
+    r = requests.get(
+        "https://gen.pollinations.ai/image/" + quote(prompt[:900]),
+        params={"width": 864, "height": 1536, "seed": seed,
+                "nologo": "true", "model": POLL_MODEL},
+        headers={"Authorization": f"Bearer {POLL_KEY}"},
+        timeout=240)
+    if r.status_code == 401:
+        raise RuntimeError(
+            "pollinations: 401 - key rejected. Use a secret sk_ key, not pk_")
+    if r.status_code == 402:
+        raise RuntimeError(
+            "pollinations: 402 - Pollen balance empty. Claim free Quest "
+            "Pollen at enter.pollinations.ai, then retry")
+    if r.status_code != 200 or "image" not in r.headers.get("content-type", ""):
+        raise RuntimeError(f"pollinations: status {r.status_code} {r.text[:120]}")
+    open(out, "wb").write(r.content)
+
+
+def _pollinations_classic(prompt, seed, out):
+    """Keyless fallback. 1 image at a time, >=45s apart per IP, else 402."""
+    global _LAST_POLL
+    from urllib.parse import quote
+    wait = 50 - (time.time() - _LAST_POLL)
+    if wait > 0:
+        time.sleep(wait)
+    for attempt in range(2):
+        _LAST_POLL = time.time()
+        r = requests.get(
+            "https://image.pollinations.ai/prompt/" + quote(prompt[:900]),
+            params={"width": 864, "height": 1536, "seed": seed,
+                    "nologo": "true", "model": "flux"},
+            timeout=240)
+        if r.status_code == 402:
+            # Too soon for the next free slot: honour Retry-After, once.
+            try:
+                delay = int(r.headers.get("Retry-After", "60"))
+            except ValueError:
+                delay = 60
+            if attempt == 0:
+                time.sleep(delay + 5)
+                continue
+            raise RuntimeError(
+                "pollinations: status 402 - free slot not ready. "
+                "Add a POLLINATIONS_API_KEY, or wait and retry")
+        if r.status_code != 200 or "image" not in r.headers.get("content-type", ""):
+            raise RuntimeError(f"pollinations: status {r.status_code}")
+        open(out, "wb").write(r.content)
+        return
+
+
 def gen_image(prompt, seed, out):
     errs = []
     for prov in PROVIDERS:
         try:
             if prov == "pollinations":
-                from urllib.parse import quote
-                r = requests.get("https://image.pollinations.ai/prompt/" + quote(prompt[:900]),
-                                 params={"width": 864, "height": 1536, "seed": seed, "nologo": "true", "model": "flux"},
-                                 timeout=240)
-                if r.status_code != 200 or "image" not in r.headers.get("content-type", ""):
-                    raise RuntimeError(f"status {r.status_code}")
-                open(out, "wb").write(r.content)
+                if POLL_KEY:
+                    _pollinations_keyed(prompt, seed, out)
+                else:
+                    _pollinations_classic(prompt, seed, out)
                 return
             if prov == "gemini":
+                # Free Gemini API keys have 0 quota for image models
+                # (429, limit: 0). Only try it if the user opted in
+                # knowing billing is needed.
                 for gm in GEM_IMGS:
                     r = requests.post(
                         f"https://generativelanguage.googleapis.com/v1beta/models/{gm}:generateContent",
@@ -81,7 +144,7 @@ def gen_image(prompt, seed, out):
                         json={"contents": [{"parts": [{"text": prompt}]}],
                               "generationConfig": {"responseModalities": ["IMAGE"]}}, timeout=240)
                     if r.status_code != 200:
-                        errs.append(f"{gm}: {r.status_code} {r.text[:120]}")
+                        errs.append(f"{gm}: {r.status_code} {r.text[:200]}")
                         continue
                     for part in r.json()["candidates"][0]["content"]["parts"]:
                         d = part.get("inlineData") or part.get("inline_data")
