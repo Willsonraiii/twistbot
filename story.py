@@ -1,4 +1,10 @@
-"""Story generation for Twist & Truth: writes several options, scores them, keeps the best."""
+"""Story generation for Twist & Truth: dialogue-only episodes.
+
+The characters TALK to each other. There is no narrator and no
+storyteller voice-over: every beat is one character speaking a line
+of dialogue, and the Owl Detective is a character who speaks, not
+a narrator. Writes several options, scores them, keeps the best.
+"""
 import os, json, time, requests
 
 KEY = os.environ.get("GEMINI_API_KEY", "")
@@ -78,44 +84,83 @@ def gen_prompt(fmt, past):
     past_txt = "\n".join(f"- {p}" for p in past[:40]) or "- (none yet)"
     return f"""You write 45-second vertical video scripts for the YouTube Shorts channel "Twist & Truth":
 original mystery stories with a moral ending, for ALL AGES worldwide (not kids-targeted).
-Narrator: the Owl Detective, witty, dramatic, with short punchlines.
+This is DIALOGUE ONLY. There is NO narrator and NO storyteller. Every beat is one character
+speaking to another character. The Owl Detective is a character who speaks, not a narrator.
 Episode format: {fmt}
 Do NOT repeat or resemble these past stories:
 {past_txt}
 
 Write {OPTIONS} DIFFERENT story options. Rules for each:
 - Totally original. No retelling of famous fables or known stories.
-- Beat 1 is the Owl speaking a shocking or puzzling hook (first 2 seconds must grab attention).
-- 10 to 12 beats. Each beat = ONE short narration line of 8 to 14 words, simple clear English, one new visual per beat.
-- Rising tension: something goes wrong or is revealed every 1-2 beats.
-- A fake-out twist first, then the REAL twist. Plant one fair visual clue early and pay it off.
-- Second-to-last beat: the Owl says the moral in one sentence. Last beat: the Owl asks viewers to comment their guess or opinion (a question).
-- Total narration 90 to 120 words.
+- ENGAGING, not flat: beat 1 is a SHOCKING line of dialogue in the first 2 seconds
+  (a gasp, an accusation, a impossible claim) — no setup, no "once upon a time",
+  no describing the scene in words. Short punchy lines. A new tension, reaction
+  or reveal every 1-2 beats. Characters REACT to each other — surprise, doubt,
+  laughter, fear — they do not just state facts one after another.
+- 10 to 12 beats. Each beat = ONE character speaking ONE line of 5 to 16 words,
+  simple clear English. At least 3 beats must end with "!" or "?" so the delivery
+  has energy. Use natural pauses: a short line, then a reaction, not long speeches.
+- A fake-out twist first, then the REAL twist. Plant one fair visual clue early
+  and pay it off in dialogue.
+- Second-to-last beat: the Owl speaks the moral as dialogue, in his own voice
+  (for example "Owl: So the real thief was greed all along!"). Last beat: a
+  character asks viewers a question ("What would YOU have done?").
+- Total dialogue 90 to 120 words.
 - Safe for all ages: no gore, violence, sexual content, real people, brands, politics or religion. Suspense, not horror.
-- 2 to 4 recurring characters. In "cast", give each a fixed visual description (age, clothing colors, hair, one distinctive feature).
+- Cast: the Owl Detective plus 2 to 3 other characters (2-4 total). In "cast",
+  give each a fixed visual description (age, clothing colors, hair, one distinctive
+  feature). Every "speaker" must be a name in "cast". At least 2 different
+  characters must speak in the episode.
 - "scene" = a vivid visual description of the shot (setting, action, mood, camera angle). Do not put text in the image.
+  The speaker should be FRONT-FACING in the scene, so the audience can see them talk.
 - "sfx" is one of: {SFX}. Use sparingly, only at big moments.
 Return ONLY JSON:
 {{"stories":[{{"title":"max 60 chars, curiosity-driven","twist":"one sentence","moral":"one sentence",
-"cast":{{"Name":"visual description"}},
-"beats":[{{"narration":"...","scene":"...","cast":["Name"],"owl":false,"sfx":"none"}}],
+"cast":{{"Owl":"wise owl detective in a brown coat and round glasses","Name":"visual description"}},
+"beats":[{{"speaker":"Owl","line":"...","scene":"...","cast":["Owl","Name"],"sfx":"none"}}],
 "description":"two engaging lines for the video description","tags":["mystery","story","moral"]}}]}}"""
+
+
+def _beat_text(b):
+    """The spoken text of a beat, new dialogue format or old narration format."""
+    if not isinstance(b, dict):
+        return ""
+    return (b.get("line") or b.get("narration") or "").strip()
+
+
+def _beat_speaker(story, b):
+    if not isinstance(b, dict):
+        return ""
+    sp = (b.get("speaker") or "").strip()
+    if sp:
+        return sp
+    if b.get("owl"):
+        return "Owl"
+    cast = story.get("cast") if isinstance(story, dict) else {}
+    if isinstance(cast, dict) and cast:
+        return next(iter(cast))
+    return "Owl"
 
 
 def score_prompt(stories):
     items = []
     for i, s in enumerate(stories):
         items.append({"i": i, "title": s["title"], "twist": s["twist"],
-                      "script": " / ".join(b["narration"] for b in s["beats"])})
+                      "script": " / ".join(f"{_beat_speaker(s, b)}: {_beat_text(b)}" for b in s["beats"])})
     return f"""You are a strict YouTube Shorts story editor. Score each story 1-10 on:
-hook (first 2 seconds), twist (surprising but fair), pace (no filler), originality, emotion (satisfying moral).
+hook (first 2 seconds — a shocking line of dialogue, not setup), dialogue (do the
+characters sound like real people talking to each other, with reactions and energy,
+not flat statements?), twist (surprising but fair), pace (no filler), originality,
+emotion (satisfying moral).
 Be harsh: 7 means good, 9 means excellent. Return ONLY JSON:
 {{"scores":[{{"i":0,"hook":0,"twist":0,"pace":0,"originality":0,"emotion":0,"total":0}}]}}
-total = average of the five scores.
+total = average of the six scores.
 Stories: {json.dumps(items)}"""
 
 
 def valid(s):
+    """Dialogue-only validation. Old narration-style beats are converted
+    to Owl dialogue instead of crashing, so a queued old story still works."""
     try:
         if not isinstance(s, dict):
             return False
@@ -126,22 +171,48 @@ def valid(s):
             s["cast"] = {}
         if not 8 <= len(b) <= 14:
             return False
-        for x in b:
-            if not isinstance(x, dict):
-                return False
-            if not isinstance(x.get("narration"), str) or not isinstance(x.get("scene"), str):
-                return False
-            if not x["narration"].strip() or not x["scene"].strip() or len(x["narration"].split()) > 24:
-                return False
         s.setdefault("cast", {})
         s.setdefault("tags", [])
         s.setdefault("description", "")
+        if "Owl" not in s["cast"]:
+            s["cast"]["Owl"] = "wise owl detective in a brown coat and round glasses"
+        speakers = set()
+        lively = 0
+        legacy = 0  # beats converted from old narration format
         for x in b:
+            if not isinstance(x, dict):
+                return False
+            # Backwards compat: an old-style narration beat becomes Owl dialogue.
+            if not x.get("line") and x.get("narration"):
+                x["line"] = x.pop("narration")
+                x["speaker"] = "Owl" if x.pop("owl", False) else x.get("speaker") or "Owl"
+                legacy += 1
+            if not isinstance(x.get("line"), str) or not isinstance(x.get("scene"), str):
+                return False
+            line = x["line"].strip()
+            words = line.split()
+            if not line or not x["scene"].strip() or not 4 <= len(words) <= 18:
+                return False
+            sp = (x.get("speaker") or "").strip()
+            if sp not in s["cast"]:
+                return False
+            speakers.add(sp)
+            if line.endswith(("!", "?")):
+                lively += 1
             x["cast"] = [n for n in x.get("cast", []) if n in s["cast"]]
+            if sp not in x["cast"]:
+                x["cast"] = [sp] + x["cast"]
             x["sfx"] = x.get("sfx", "none") if x.get("sfx") in SFX.split("|") else "none"
-            x["owl"] = bool(x.get("owl"))
-        b[0]["owl"] = True
-        b[-1]["owl"] = True
+            x.pop("narration", None)
+            x.pop("owl", None)
+        # A brand-new dialogue story needs at least 2 speakers. A whole
+        # story converted from the old narration format is the one
+        # exception: it is all Owl speaking, and it must still render
+        # instead of crashing — it just sounds like the Owl telling it.
+        if len(speakers) < 2 and legacy != len(b):
+            return False
+        if lively < 2:
+            return False
         return bool(s.get("title")) and bool(s.get("twist"))
     except Exception:
         return False
