@@ -28,10 +28,7 @@ Each beat is one character SPEAKING, shown as a PROPER SCENE:
     distinct voice per character — no portrait overlay at all.
     The scene moves with a SMOOTH slow drift only: a slow Ken
     Burns zoom and a slow one-direction pan across the beat, a
-    tiny slow nod, a smooth punch zoom on "!" / "?" lines, and a
-    slide/scale-in when the speaker changes — plus ONE hard mid-beat
-    cut to a punch-in close-up of the same scene, so the picture
-    changes inside the beat instead of sitting still for 3-4 s.
+    tiny slow nod, and a slide-in when the speaker changes.
     A free mystery music bed plays under the whole episode, mixed
     low under the voices. NO mouth is drawn:
     a drawn mouth was tried twice and landed in the wrong place
@@ -49,14 +46,14 @@ HONEST LIMITS (do not oversell this):
     mouth did. It was dropped, not shipped unverified.
   * This is NOT true generated video clips. Free tools cannot
     generate a moving video per beat. What moves is a slow smooth
-    drift (zoom + pan), a tiny nod, a smooth punch zoom and a
-    slide-in, plus ONE mid-beat cut to a punch-in close-up of the
-    SAME scene image — the cut is a reframing, not a second
-    generated shot (a generated second shot per beat would double
-    the Pollen cost and double the ~10 min keyless-fallback time
-    while the Pollen balance is empty). The earlier version's
+    drift (zoom + pan), a tiny nod, and a
+    slide-in. The earlier version's
     tilt/sway/voice-bob made the whole photo shake, so it was
-    removed on 2026-12-03 — see _puppet_frame.
+    removed on 2026-12-03 — see _puppet_frame. A mid-beat punch-in
+    cut and a punch zoom on "!" / "?" lines were added the same day
+    to make beats feel less still, and REMOVED the same day: the
+    user called them unnecessary zooming/shaking. There is no zoom
+    jump of any kind any more — only the slow drift.
   * No gTTS anywhere: it is the flattest free voice and is only
     ever used for throwaway lines. Main characters use expressive
     neural Edge voices only. No paid voice service is used.
@@ -622,10 +619,11 @@ def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
     mono, RMS per frame, envelope follower (instant attack, slow
     release), normalised to the 95th percentile. Loud = mouth open.
     This is NOT phoneme-perfect: it knows loudness, not letters.
-    NOTE 2026-12-03: the envelope is used ONLY to pick the punch
-    moment in _render_scene_beat — it no longer drives any
-    per-frame motion, because the voice-synced bob made the whole
-    photo shake.
+    NOTE 2026-12-03: the envelope no longer drives any motion at
+    all — the voice-synced bob made the whole photo shake, and the
+    punch zoom it used to pick was removed the same day as
+    unnecessary zooming. It is kept only because the render path
+    still computes it; it is not used for any visual.
     """
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
@@ -654,7 +652,7 @@ def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
 
 
 
-def _puppet_frame(big, t, duration, op, punch_t, intro_dir, cut_at=None):
+def _puppet_frame(big, t, duration, op, intro_dir):
     """One frame of the 2D puppet animation, whole-image only.
 
     No face coordinates are used anywhere here — the whole scene
@@ -676,60 +674,36 @@ def _puppet_frame(big, t, duration, op, punch_t, intro_dir, cut_at=None):
         ~24 px total across the beat, linear;
       * tiny slow nod: one gentle cycle per beat, <=0.4 deg — so
         slow (max ~0.03 deg/frame) it cannot read as shaking;
-      * punch zoom: on "!" / "?" lines, a smooth raised-cosine
-        bump of +4% over 1.0 s centred on the loudest moment
-        (punch_t) — eases in and out, no snap;
-      * slide/scale-in: first 0.4 s, the scene slides in ~30 px
-        from the side (direction alternates per beat) and settles
-        from ~4% zoomed-in, so a speaker change is a transition,
-        not a hard cut.
+      * slide-in: first 0.4 s, the scene slides in ~30 px
+        from the side (direction alternates per beat), so a speaker
+        change is a transition, not a hard cut.
     `op` (per-frame voice energy) is deliberately NOT used for
-    motion any more — it only picks the punch moment in
-    _render_scene_beat. big is the scene image overscanned to
+    motion any more. big is the scene image overscanned to
     1200x2133, so the drift and zoom never expose a black edge.
 
-    NOTE 2026-12-03 (mid-beat cut): a beat used to be ONE still
-    picture for 3-4 s with only the slow drift, and the user called
-    the episodes unengaging. Now every beat cuts ONCE mid-beat
-    (cut_at, ~55% through): the second shot is a punch-in close-up
-    of the SAME scene image — scale jumps to ~1.28 and drifts to
-    ~1.36, panning the other way — so the picture visibly changes
-    inside the beat without generating a second image (a generated
-    second shot would double the Pollen cost and double the ~10 min
-    keyless-fallback time while the Pollen balance is empty). It is
-    a hard cut between two smooth, monotonic moves, not a shake:
-    nothing oscillates on either side of the cut.
+    NOTE 2026-12-03 (zoom removed): a mid-beat punch-in cut
+    (scale jumping to ~1.28 at ~55% through the beat) and a punch
+    zoom on "!" / "?" lines (+4% bump) were added to make beats
+    feel less still — and the user called them unnecessary zooming /
+    shaking ("whats the unnecessary zooming shaking ????"). BOTH
+    are removed. There is no zoom jump of any kind any more: no
+    cut, no punch zoom, no scale-in — only the slow drift above.
     """
     # Progress across the beat, 0..1, monotonic.
     u = min(max(t / max(duration, 0.01), 0.0), 1.0)
-    if cut_at is not None and t >= cut_at:
-        # Second shot: punch-in close-up of the same scene.
-        u2 = min(max((t - cut_at) / max(duration - cut_at, 0.01), 0.0), 1.0)
-        scale = 1.28 + 0.08 * u2
-        tx = -24.0 * (u2 - 0.5) * intro_dir
-        ty = -30.0 * u2
-        ang = 0.4 * math.sin(2 * math.pi * u2)
-    else:
-        # Slow drift zoom: 1.00 -> 1.05, linear.
-        scale = 1.0 + 0.05 * u
-        # Slow pan: one direction per beat, ~24 px total, linear.
-        tx = 24.0 * (u - 0.5) * intro_dir
-        ty = 0.0
-        # Tiny slow nod: one gentle cycle per beat, <=0.4 deg.
-        ang = 0.4 * math.sin(2 * math.pi * u)
+    # Slow drift zoom: 1.00 -> 1.05, linear.
+    scale = 1.0 + 0.05 * u
+    # Slow pan: one direction per beat, ~24 px total, linear.
+    tx = 24.0 * (u - 0.5) * intro_dir
+    ty = 0.0
+    # Tiny slow nod: one gentle cycle per beat, <=0.4 deg.
+    ang = 0.4 * math.sin(2 * math.pi * u)
     th = math.radians(ang)
-    # Punch zoom: smooth raised-cosine bump, 1.0 s wide, +4%.
-    if punch_t is not None:
-        dt = t - punch_t
-        if -0.5 <= dt <= 0.5:
-            pe = 0.5 * (1.0 - math.cos(2 * math.pi * (dt + 0.5) / 1.0))
-            scale *= 1.0 + 0.04 * pe
-    # Slide/scale-in, first 0.4 s (cubic ease-out).
+    # Slide-in, first 0.4 s (cubic ease-out) — slide only, no zoom.
     if t < 0.4:
         e = t / 0.4
         ease = 1.0 - (1.0 - e) ** 3
         tx += intro_dir * 30.0 * (1.0 - ease)
-        scale *= 1.0 + 0.04 * (1.0 - ease)
     scale = min(max(scale, 0.98), 1.45)
     # Affine: output pixel (x, y) maps to source pixel
     # (a*x + b*y + c, d*x + e*y + f), centre (600, 1066.5) of big.
@@ -755,10 +729,10 @@ def _render_scene_beat(scene_path, mp3_path, duration, speaker, out_mp4,
     identified by the name chip, the coloured caption and their
     voice. NO mouth is drawn. The shot moves with a slow smooth
     drift — see _puppet_frame: slow zoom + one-direction pan, a
-    tiny slow nod, a smooth punch zoom on "!" / "?" lines
-    (punch=True), and a slide/scale-in (intro_dir +1/-1,
-    alternating per beat) — plus one hard mid-beat cut to a
-    punch-in close-up of the same scene.
+    tiny slow nod, and a slide-in (intro_dir +1/-1,
+    alternating per beat). No zoom jumps: the mid-beat punch-in
+    cut and the "!" / "?" punch zoom were removed 2026-12-03
+    after the user called them unnecessary zooming/shaking.
     """
     img = Image.open(scene_path).convert("RGB")
     if img.size != (W, H):
@@ -776,17 +750,6 @@ def _render_scene_beat(scene_path, mp3_path, duration, speaker, out_mp4,
         font_name = ImageFont.load_default()
     n_frames = max(1, int(round(duration * fps)))
     openness = _audio_openness(mp3_path, n_frames, fps=fps)
-    # Punch moment: the loudest frame in the middle of the line.
-    punch_t = None
-    if punch:
-        lo, hi = n_frames // 4, max(n_frames // 4 + 1, (3 * n_frames) // 4)
-        punch_t = float(int(np.argmax(openness[lo:hi])) + lo) / fps
-    # Mid-beat cut: one hard cut ~55% through the beat to a punch-in
-    # close-up of the same scene, so the picture changes inside the
-    # beat instead of sitting still for 3-4 s. Both shots must be at
-    # least ~0.9 s or the cut reads as flicker — with MIN_BEAT 2.2 s
-    # that is always true.
-    cut_at = 0.55 * duration if duration - 0.55 * duration >= 0.9 else None
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0",
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
@@ -795,7 +758,7 @@ def _render_scene_beat(scene_path, mp3_path, duration, speaker, out_mp4,
     try:
         for i in range(n_frames):
             op = float(openness[i])
-            frame = _puppet_frame(big, i / fps, duration, op, punch_t, intro_dir, cut_at)
+            frame = _puppet_frame(big, i / fps, duration, op, intro_dir)
             d = ImageDraw.Draw(frame)
             # Speaker name chip, in the speaker's colour.
             nw = d.textlength(speaker, font=font_name)
