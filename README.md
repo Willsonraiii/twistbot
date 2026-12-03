@@ -7,6 +7,7 @@ sound effects and music -> Telegram Approve/Reject -> scheduled YouTube upload.
 
 ## 1. Get the keys (free)
 - **Gemini:** aistudio.google.com -> Get API key.
+- **Pollinations (images, free):** enter.pollinations.ai -> sign in with GitHub/Google -> Keys -> create a secret `sk_` key (not `pk_`). Claim the free Quest Pollen in the dashboard (no card; 0.25 Pollen for creating your first key). Put it in settings.env as `POLLINATIONS_API_KEY`. Flux images cost about 0.002 Pollen each, so 0.25 Pollen is about 125 images.
 - **Telegram:** @BotFather -> /newbot -> token. Open your bot and press Start. Message @userinfobot to get your chat ID.
 - **YouTube (only needed for auto-upload):**
   1. Create the channel first.
@@ -23,7 +24,7 @@ Never share keys in chats. Keep them only in `.env`.
 sudo apt update && sudo apt install -y ffmpeg fonts-dejavu-core python3-pip
 cd twistbot
 pip install -r requirements.txt --break-system-packages
-edit settings.env: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY
+edit settings.env: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, GEMINI_API_KEY, POLLINATIONS_API_KEY
 python3 bot.py
 ```
 Then in Telegram send `/new`. The first video takes about 3-10 minutes. Other commands: `/status`.
@@ -52,7 +53,8 @@ No Docker on the VPS? Use the "own machine" steps above and keep it running with
 - After about 20 uploads, check YouTube retention graphs and tune the prompts in `story.py`.
 
 ## Troubleshooting
-- **"image failed":** the free image service may be busy or changed. Retry, or set `IMAGE_PROVIDERS=gemini` (needs a Gemini plan that allows images).
+- **"image failed" / Pollinations 402:** Pollen balance is empty. Claim free Quest Pollen at enter.pollinations.ai, then retry. **401:** the key is wrong - use a secret `sk_` key, not a `pk_` key. Without a key the bot falls back to the keyless endpoint, which only allows 1 image every 45+ seconds, so an episode takes much longer.
+- **Gemini image 429:** free Gemini API keys have 0 quota for image models (`limit: 0`), so Gemini is no longer tried for images by default. Do not set `IMAGE_PROVIDERS=gemini` unless billing is enabled.
 - **Gemini 429 errors:** free daily limit reached. Lower `GEN_PER_DAY`.
 - **Captions look wrong on Windows:** install the DejaVu Sans font, or use WSL.
 - **Upload goes private:** new Google API projects may force private until audited. Publish manually or request the audit.
