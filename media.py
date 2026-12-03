@@ -1,7 +1,31 @@
-"""Media pipeline: AI images + neural voice + word-highlight captions + sfx + music -> 1080x1920 mp4."""
-import os, glob, random, asyncio, subprocess, base64, io, math, shutil, time
+"""Media pipeline: dialogue video, not a narrated slideshow.
+
+Each beat is one character SPEAKING:
+  * the character gets their own expressive Edge TTS voice (free,
+    no key), with a different pitch and rate per character, so no
+    two speakers sound the same and nobody sounds flat;
+  * the speaker's front-facing portrait is animated while they
+    talk — a loudness-driven mouth flap from their own audio,
+    with a small head bob — composited over the scene image,
+    which still gets Ken Burns motion;
+  * captions burn in the speaker's name in their colour.
+
+HONEST LIMITS (do not oversell this):
+  * The mouth is a LOUDNESS-driven flap, NOT phoneme-perfect
+    lip-sync: it opens with the voice loudness, it does not know
+    which letter is being said. For cartoon faces this reads as
+    talking; it is not true lip-sync.
+  * This is NOT true generated video clips. Free tools cannot
+    generate a moving video per beat. What moves is the mouth,
+    the head bob, and the scene zoom/pan.
+  * No gTTS anywhere: it is the flattest free voice and is only
+    ever used for throwaway lines. Main characters use expressive
+    neural Edge voices only. No paid voice service is used.
+"""
+import os, glob, random, asyncio, subprocess, base64, io, math, shutil, time, hashlib
 import requests
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 A = os.environ.get("ASSETS_DIR", os.path.join(HERE, "assets"))
@@ -14,7 +38,6 @@ POLL_MODEL = os.environ.get("POLLINATIONS_IMAGE_MODEL", "flux")
 # With a key, gen.pollinations.ai has no such per-IP wait.
 _LAST_POLL = 0.0
 GEM_IMGS = [x for x in [os.environ.get("GEMINI_IMAGE_MODEL", "")] + ["gemini-3.1-flash-image", "gemini-2.5-flash-image"] if x]
-VOICE_NAR = os.environ.get("VOICE_NARRATOR", "en-US-GuyNeural")
 VOICE_OWL = os.environ.get("VOICE_OWL", "en-GB-RyanNeural")
 RATE = os.environ.get("VOICE_RATE", "+8%")
 STYLE = os.environ.get(
@@ -23,7 +46,76 @@ STYLE = os.environ.get(
     "vertical 9:16 composition, no text, no watermark")
 W, H = 1080, 1920
 MIN_BEAT, GAP = 2.2, 0.25
-OWL_BOTTOM = 1300
+FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+# Expressive neural Edge TTS voices only (free, no key). Each entry is
+# (voice, pitch in semitones, rate delta in %). Pitch AND rate are
+# varied per character — a different voice name with the same flat
+# delivery is not enough. gTTS is deliberately not in this pool.
+VOICE_POOL = [
+    ("en-US-EricNeural", +3, +12),
+    ("en-US-GuyNeural", +1, +5),
+    ("en-US-AnaNeural", +4, +15),
+    ("en-GB-SoniaNeural", +3, +10),
+    ("en-US-AriaNeural", +3, +12),
+    ("en-US-JennyNeural", +2, +10),
+    ("en-GB-LibbyNeural", +4, +18),
+    ("en-US-DavisNeural", -2, -5),
+    ("en-GB-MaisieNeural", +5, +20),
+    ("en-US-ChristopherNeural", -1, 0),
+    ("en-GB-RyanNeural", +2, +8),
+    ("en-US-RogerNeural", -3, -8),
+]
+
+# Speaker colours (hex RGB), used for the name chip and captions.
+SPEAKER_COLOURS = ["FF8C00", "468CFF", "3CB45A", "DC3C78", "8A5CFF",
+                   "E0A800", "2E9E8C", "D94F30", "5A7DFF", "C77DFF"]
+
+
+def _hash_int(name):
+    return int(hashlib.sha256(str(name).encode("utf-8")).hexdigest()[:8], 16)
+
+
+def assign_voices(cast):
+    """One distinct expressive voice per character, deterministic by name.
+
+    The Owl keeps VOICE_OWL. Every other character gets the next
+    unused voice from VOICE_POOL (by name hash, skipping any voice
+    already taken), so the same cast always sounds the same across
+    episodes and no two speakers in one episode share a voice.
+    Returns {name: (voice, pitch_semitones, rate_delta_pct)}.
+    """
+    out = {}
+    used = set()
+    used_pr = set()
+    names = sorted(cast or {})
+    if "Owl" in names:
+        out["Owl"] = (VOICE_OWL, +2, +8)
+        used.add(VOICE_OWL)
+        used_pr.add((+2, +8))
+    for name in names:
+        if name in out:
+            continue
+        start = _hash_int(name) % len(VOICE_POOL)
+        for k in range(len(VOICE_POOL)):
+            voice, pitch, rate = VOICE_POOL[(start + k) % len(VOICE_POOL)]
+            # Distinct voice AND distinct pitch/rate, so two characters
+            # never end up sounding the same.
+            if voice not in used and (pitch, rate) not in used_pr:
+                out[name] = (voice, pitch, rate)
+                used.add(voice)
+                used_pr.add((pitch, rate))
+                break
+    return out
+
+
+def speaker_colour(name):
+    return SPEAKER_COLOURS[_hash_int(name) % len(SPEAKER_COLOURS)]
+
+
+def _hex_to_rgb(hex_str):
+    h = (hex_str or "FFFFFF").lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 
 def run(cmd, **kw):
@@ -165,28 +257,43 @@ def beat_prompt(story, b):
     return f"{STYLE}. {b['scene']}." + (f" Characters: {cast}." if cast else "")
 
 
-def fit(path, owl):
+def portrait_prompt(story, speaker):
+    """Front-facing portrait of one character, for the talking head.
+
+    One portrait per character per episode (not per beat), so the
+    image cost stays at 10-12 scene images + 2-4 portraits.
+    """
+    desc = story["cast"].get(speaker, speaker)
+    return (f"{STYLE}. Front-facing portrait, head and shoulders, looking "
+            f"straight at the camera, mouth closed, plain dark background. "
+            f"Character: {speaker}, {desc}.")
+
+
+def fit(path, owl=False):
     im = Image.open(path).convert("RGB")
     r = max(W / im.width, H / im.height)
     im = im.resize((math.ceil(im.width * r), math.ceil(im.height * r)), Image.LANCZOS)
     l, t = (im.width - W) // 2, (im.height - H) // 2
     im = im.crop((l, t, l + W, t + H))
-    op = f"{A}/owl.png"
-    if owl and os.path.exists(op):
-        o = Image.open(op).convert("RGBA")
-        ow = int(W * 0.62)
-        o = o.resize((ow, int(o.height * ow / o.width)), Image.LANCZOS)
-        im.paste(o, ((W - ow) // 2, OWL_BOTTOM - o.height), o)
     im.save(path, "JPEG", quality=92)
 
 
-# ---------- voice ----------
-async def _tts(text, voice, out):
+# ---------- voices: one expressive Edge voice per character, no narrator ----------
+async def _tts(text, voice, out, pitch_semi=0, rate_pct=0):
+    """Expressive neural Edge TTS (free, no key).
+
+    pitch_semi: semitones (+ = higher). rate_pct: delta in percent.
+    "..." becomes a real pause so the delivery breathes, and "!" / "?"
+    in the line itself drive the intonation — flat, monotone lines
+    are a story problem, not just a voice problem.
+    """
     import edge_tts
-    try:
-        com = edge_tts.Communicate(text, voice, rate=RATE, boundary="WordBoundary")
-    except TypeError:
-        com = edge_tts.Communicate(text, voice, rate=RATE)
+    ssml_text = text.replace("...", '<break time="450ms"/>')
+    com = edge_tts.Communicate(
+        ssml_text, voice,
+        rate=f"{rate_pct:+d}%",
+        pitch=f"{pitch_semi * 8:+d}Hz",
+        boundary="WordBoundary")
     audio, words = bytearray(), []
     async for ch in com.stream():
         if ch["type"] == "audio":
@@ -197,16 +304,138 @@ async def _tts(text, voice, out):
     return words
 
 
-def tts_one(text, voice, out):
-    return asyncio.run(_tts(text, voice, out))
+def tts_one(text, voice, out, pitch_semi=0, rate_pct=0):
+    return asyncio.run(_tts(text, voice, out, pitch_semi, rate_pct))
 
 
-# ---------- captions (word highlight, big, above the Shorts UI) ----------
+# ---------- talking portrait: loudness-driven mouth flap ----------
+def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
+    """Per-frame mouth openness 0..1 from the audio loudness envelope.
+
+    Same approach as the Nov 30 lip-sync pipeline: decode to 16 kHz
+    mono, RMS per frame, envelope follower (instant attack, slow
+    release), normalised to the 95th percentile. Loud = mouth open.
+    This is NOT phoneme-perfect: it knows loudness, not letters.
+    """
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = os.path.join(tmp, "audio.raw")
+        run(["ffmpeg", "-y", "-v", "error", "-i", mp3_path,
+             "-ac", "1", "-ar", str(sr), "-f", "s16le", raw])
+        pcm = np.fromfile(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    hop = sr // fps
+    rms = np.zeros(n_frames, dtype=np.float32)
+    for i in range(n_frames):
+        seg = pcm[i * hop:(i + 1) * hop]
+        if len(seg):
+            rms[i] = float(np.sqrt(np.mean(seg ** 2)))
+    env = np.zeros_like(rms)
+    peak = 0.0
+    for i, v in enumerate(rms):
+        peak = v if v > peak else peak * 0.86
+        env[i] = peak
+    ref = np.percentile(env, 95) if len(env) else 1.0
+    if ref <= 0:
+        ref = 1.0
+    env = np.clip(env / ref, 0, 1)
+    env = np.convolve(env, np.ones(3) / 3.0, mode="same")
+    return np.clip((env - 0.10) / 0.75, 0, 1) ** 0.7
+
+
+def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4, fps=25):
+    """Render the speaker's portrait talking: mouth flap + head bob.
+
+    Portrait is 540x720. Mouth geometry is a heuristic for a
+    front-facing head-and-shoulders portrait (mouth centre ~64% down,
+    ~27% wide); generated portraits vary, so the mouth is drawn
+    small and soft-edged and the original mouth is covered with a
+    chin-coloured patch first. No eye blink is drawn: eye positions
+    are unknown for generated portraits and a blink in the wrong
+    place would look worse than no blink.
+    """
+    PW, PH = 540, 720
+    img = Image.open(portrait_path).convert("RGB")
+    r = max(PW / img.width, PH / img.height)
+    img = img.resize((math.ceil(img.width * r), math.ceil(img.height * r)), Image.LANCZOS)
+    l, t = (img.width - PW) // 2, (img.height - PH) // 2
+    base = img.crop((l, t, l + PW, t + PH))
+    mx, my = PW // 2, int(PH * 0.64)
+    mw, mh_max = int(PW * 0.27), int(PH * 0.055)
+    # Chin colour just below the mouth, for the soft patch.
+    arr = np.asarray(base.crop((mx - 20, my + mh_max, mx + 20, my + mh_max + 30)), dtype=np.float32)
+    chin = tuple(int(v) for v in arr.reshape(-1, 3).mean(axis=0))
+    pw, ph = int(mw * 1.15), max(18, int(mh_max * 0.5))
+    tile = Image.new("RGB", (pw, ph), chin)
+    mask = Image.new("L", (pw, ph), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, pw - 1, ph - 1], fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(radius=5))
+    colour = _hex_to_rgb(speaker_colour(speaker))
+    try:
+        font_name = ImageFont.truetype(FONT_PATH, 34)
+    except Exception:
+        font_name = ImageFont.load_default()
+    n_frames = max(1, int(round(duration * fps)))
+    openness = _audio_openness(mp3_path, n_frames, fps=fps)
+    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{PW}x{PH}", "-r", str(fps), "-i", "pipe:0",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+           "-pix_fmt", "yuv420p", "-r", str(fps), out_mp4]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    try:
+        for i in range(n_frames):
+            op = float(openness[i])
+            dy = int(round(2 * op)) - 1  # tiny head bob with the voice
+            frame = Image.new("RGB", (PW, PH), chin)
+            frame.paste(base, (0, dy))
+            d = ImageDraw.Draw(frame)
+            frame.paste(tile, (mx - pw // 2, my - ph // 2 + dy), mask)
+            if op < 0.12:
+                d.arc([mx - mw * 0.40, my - mh_max * 0.30 + dy,
+                       mx + mw * 0.40, my + mh_max * 0.30 + dy],
+                      start=15, end=165, fill=(90, 45, 35), width=3)
+                d.line([mx - mw * 0.32, my + dy, mx + mw * 0.32, my + dy],
+                       fill=(70, 35, 28), width=3)
+            else:
+                h = max(6.0, op * mh_max)
+                w = mw * (0.72 + 0.28 * op)
+                d.ellipse([mx - w / 2, my - h / 2 + dy, mx + w / 2, my + h / 2 + dy],
+                          fill=(40, 12, 10))
+                th = h * 0.45
+                d.ellipse([mx - w * 0.28, my + h / 2 - th + dy,
+                           mx + w * 0.28, my + h / 2 + dy], fill=(170, 70, 70))
+                if op > 0.55:
+                    d.ellipse([mx - w * 0.42, my - h / 2 + dy,
+                               mx + w * 0.42, my - h / 2 + h * 0.28 + dy],
+                              fill=(245, 240, 230))
+            # Speaker name chip, in the speaker's colour.
+            nw = d.textlength(speaker, font=font_name)
+            d.rounded_rectangle([16, 16, 16 + nw + 28, 62], radius=14, fill=colour)
+            d.text((30, 20), speaker, font=font_name, fill=(255, 255, 255))
+            proc.stdin.write(frame.tobytes())
+    finally:
+        proc.stdin.close()
+        proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError("talking portrait ffmpeg failed")
+
+
+# ---------- captions (word highlight + speaker name in their colour) ----------
 def _t(x):
     return f"{int(x // 3600)}:{int(x % 3600 // 60):02}:{x % 60:05.2f}"
 
 
+def _ass_colour(hex_rgb):
+    h = (hex_rgb or "FFFFFF").lstrip("#")
+    return f"&H00{h[4:6]}{h[2:4]}{h[0:2]}".upper()
+
+
 def write_ass(words, path, group=3):
+    """words: (start, end, text, speaker) tuples in time order.
+
+    Word highlight in yellow, speaker name in their colour on the
+    first caption group of each beat. Word timing is exact from
+    Edge TTS WordBoundary events (fallback: even split in render).
+    """
     hdr = ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\n\n[V4+ Styles]\n"
            "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,"
            "Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,"
@@ -216,7 +445,8 @@ def write_ass(words, path, group=3):
     lines = []
     groups = [words[i:i + group] for i in range(0, len(words), group)]
     for gi, g in enumerate(groups):
-        for k, (s, e, _) in enumerate(g):
+        sp = g[0][3] if len(g[0]) > 3 else ""
+        for k, (s, e, _) in enumerate([(w[0], w[1], w[2]) for w in g]):
             if k + 1 < len(g):
                 end = g[k + 1][0]
             else:
@@ -224,6 +454,11 @@ def write_ass(words, path, group=3):
                 end = nxt if nxt - e < 0.3 else e + 0.1
             txt = " ".join(("{\\c&H0000FFFF&}" + w[2].upper() + "{\\c&H00FFFFFF&}") if j == k else w[2].upper()
                            for j, w in enumerate(g))
+            # Speaker name in their colour on every caption event, so the
+            # name is visible for the whole line, not just the first word.
+            if sp:
+                colour = _ass_colour(speaker_colour(sp))
+                txt = f"{{\\c{colour}}}{sp}:{{\\c&H00FFFFFF&}} {txt}"
             lines.append(f"Dialogue: 0,{_t(s)},{_t(max(end, s + 0.05))},Default,,0,0,0,,{txt}")
     open(path, "w", encoding="utf-8").write(hdr + "\n".join(lines) + "\n")
 
@@ -244,19 +479,32 @@ def zoom(i, N):
 def render(story, wd, out):
     ensure_assets()
     seed = abs(hash(story["title"])) % 100000
+    voices = assign_voices(story.get("cast", {}))
+    # One talking portrait per character (not per beat): 2-4 images.
+    portraits = {}
+    for j, name in enumerate(sorted(story.get("cast", {}))):
+        ppath = f"{wd}/portrait-{j}.jpg"
+        try:
+            gen_image(portrait_prompt(story, name), seed + 1000 + j, ppath)
+        except Exception:
+            ppath = None  # fall back to the scene image for this speaker
+        portraits[name] = ppath
     clips, wavs, words_all, sfx, t0 = [], [], [], [], 0.0
     for i, b in enumerate(story["beats"]):
+        speaker = b.get("speaker") or "Owl"
+        line = b.get("line") or b.get("narration") or ""
+        voice, pitch, rate = voices.get(speaker, (VOICE_OWL, +2, +8))
         img = f"{wd}/{i}.jpg"
         gen_image(beat_prompt(story, b), seed + i, img)
-        fit(img, b.get("owl"))
+        fit(img)
         mp3 = f"{wd}/{i}.mp3"
-        w = tts_one(b["narration"], VOICE_OWL if b.get("owl") else VOICE_NAR, mp3)
+        w = tts_one(line, voice, mp3, pitch_semi=pitch, rate_pct=rate)
         vd = dur(mp3)
         d = max(MIN_BEAT, vd + GAP)
         if not w:  # fallback: spread words evenly
-            toks = b["narration"].split()
+            toks = line.split()
             w = [(vd * k / len(toks), vd * (k + 1) / len(toks), tk) for k, tk in enumerate(toks)]
-        words_all += [(t0 + s, t0 + e, tx) for s, e, tx in w]
+        words_all += [(t0 + s, t0 + e, tx, speaker) for s, e, tx in w]
         run(["ffmpeg", "-y", "-i", mp3, "-af", f"apad=whole_dur={d}", "-ar", "44100", "-ac", "1", f"{wd}/{i}.wav"])
         N = int(d * 30)
         run(["ffmpeg", "-y", "-i", img, "-vf",
@@ -264,12 +512,24 @@ def render(story, wd, out):
              f"fade=t=in:st=0:d=0.1,fade=t=out:st={d - 0.1:.2f}:d=0.1",
              "-t", f"{d:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads", str(T),
              "-pix_fmt", "yuv420p", f"{wd}/{i}.mp4"])
-        clips.append(f"{wd}/{i}.mp4")
+        # Talking portrait over the scene (top centre, 540x720 at 270,110).
+        # If the portrait failed, the scene image itself is the portrait
+        # source — the mouth position is then approximate, not exact.
+        ppath = portraits.get(speaker) or img
+        talk_mp4 = f"{wd}/{i}-talk.mp4"
+        _render_talking_portrait(ppath, mp3, d, speaker, talk_mp4)
+        run(["ffmpeg", "-y", "-i", f"{wd}/{i}.mp4", "-i", talk_mp4,
+             "-filter_complex", "[0:v][1:v]overlay=270:110",
+             "-t", f"{d:.2f}", "-c:v", "libx264", "-preset", "veryfast",
+             "-crf", "21", "-threads", str(T), "-pix_fmt", "yuv420p",
+             f"{wd}/{i}-final.mp4"])
+        clips.append(f"{wd}/{i}-final.mp4")
         wavs.append(f"{wd}/{i}.wav")
         if b.get("sfx", "none") != "none" and os.path.exists(f"{A}/sfx/{b['sfx']}.wav"):
             sfx.append((f"{A}/sfx/{b['sfx']}.wav", int((t0 + 0.1) * 1000)))
         os.remove(img)
         os.remove(mp3)
+        os.remove(talk_mp4)
         t0 += d
     open(f"{wd}/vl.txt", "w").write("".join(f"file '{c}'\n" for c in clips))
     open(f"{wd}/al.txt", "w").write("".join(f"file '{a}'\n" for a in wavs))
