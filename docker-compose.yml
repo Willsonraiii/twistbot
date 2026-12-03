@@ -1,0 +1,15 @@
+services:
+  twistbot:
+    build: .
+    restart: unless-stopped
+    env_file: settings.env
+    environment:
+      - TZ=Asia/Kathmandu
+    volumes:
+      - ./data:/data
+      - ./assets:/app/assets
+    mem_limit: 1700m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }

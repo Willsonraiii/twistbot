@@ -1,0 +1,19 @@
+# Environment & secrets
+settings.env
+*.env
+
+# Local runtime data
+data/*
+!data/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local tools & archives
+.claude/
+*.zip
+/twistbot/

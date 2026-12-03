@@ -1,0 +1,8 @@
+TWIST & TRUTH BOT - 3 STEPS
+
+1. Open a terminal in this folder and run:   ./install.sh
+2. Open settings.env, fill the 3 blank lines (token, chat id, Gemini key), save.
+3. Run:   ./run.sh      then send /new to your bot in Telegram.
+
+First video arrives in about 5-10 minutes. Press Approve or Reject.
+(YouTube upload setup is optional and can be done later, see README.md.)
