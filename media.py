@@ -7,7 +7,17 @@ Each beat is one character SPEAKING, shown as a PROPER SCENE:
   * the MAIN VISUAL for the whole beat is the scene image itself,
     full-screen 1080x1920: a WIDE SHOT of the story happening —
     the characters visible IN the environment, doing the thing in
-    the line, the room / street / forest clearly visible. NO big
+    the line, the room / street / forest clearly visible. The
+    image is generated from the beat's "visual" + setting (see
+    beat_prompt), so the picture shows what is actually being
+    said in that beat — before 2026-12-03 the prompt used only
+    the generic scene description and never the line, so the
+    visual could show something else while the voice said
+    another thing, which the user called useless. The line
+    itself is deliberately NOT quoted in the image prompt:
+    quoting it made the model draw objects the line says are
+    absent (a crown in the "empty" case) and render the words
+    as text in the image. NO big
     face: the old full-screen talking portrait filled the frame
     with one giant close-up face and the user hated it ("why so
     big faces? show proper scenes"), so it was removed on
@@ -274,25 +284,55 @@ def gen_image(prompt, seed, out):
 
 
 def beat_prompt(story, b):
-    """Wide-shot scene prompt for one beat.
+    """Wide-shot scene prompt for one beat — ALIGNED to the line.
 
-    The scene is the WHOLE visual for the beat, so it must be a
-    proper story scene, not a face: camera pulled back, the whole
-    location visible, the characters in it at full-body / three-
-    quarter size doing the action in the line. The framing line is
-    explicit because image models default to a close-up face
-    whenever a character is named — and a giant face filling the
-    frame is exactly what the user rejected. Cast descriptions
-    are repeated verbatim every beat so the same characters look
-    like the same people in every scene.
+    The picture must show what the character is SAYING in this
+    beat, not just the setting. Before 2026-12-03 this prompt used
+    only b['scene'] and the cast, and never the line — so the image
+    could show anything in the location while the voice said
+    something else, and the user called that useless ("one
+    character says one thing but visual is another"). Now the
+    prompt is built from the beat's "visual" (what is on screen
+    during that exact line: who is where, doing what, which object
+    is visible, what reaction the speaker shows) plus the scene
+    (the setting) and the cast. If the line mentions an object,
+    the visual names it, so it is in the picture; if the line is
+    a question, the visual shows the speaker looking at the thing
+    asked about. Beats with no visual field (old stories) get one
+    derived from their line + scene, so they still render aligned.
+    The line itself is NOT quoted verbatim in the prompt: quoting
+    it made the image model draw objects the line says are ABSENT
+    (it drew a crown in the case for "the crown is gone!") and
+    render the words as text in the picture. The visual already
+    carries the line's meaning, including which objects must be
+    present — and for an absent object the visual must describe
+    the emptiness WITHOUT naming the missing object, because the
+    model latches onto the noun and draws it anyway. The wide-shot
+    framing line stays: camera pulled back, whole location
+    visible, characters no taller than one third of the frame,
+    NOT a close-up, NO giant face. Cast descriptions are repeated
+    verbatim every beat so the same characters look like the same
+    people in every scene.
     """
+    speaker = (b.get("speaker") or "Owl").strip()
+    line = (b.get("line") or b.get("narration") or "").strip()
+    visual = (b.get("visual") or "").strip()
+    if not visual:
+        # Old beat with no visual field: derive one from the line +
+        # scene so the image still shows what is being said.
+        visual = f"{speaker} in the scene, acting out this line: \"{line}\". {b.get('scene', '')}".strip()
     cast = "; ".join(f"{n}: {story['cast'][n]}" for n in b.get("cast", []) if n in story["cast"])
     framing = ("WIDE SHOT, full scene, camera pulled back: show the whole "
                "location and the characters' full bodies inside it, "
                "characters no taller than one third of the frame, the "
                "environment clearly visible. NOT a close-up, NOT a "
-               "portrait, NO giant face, no face filling the frame.")
-    return f"{STYLE}. {framing} {b['scene']}." + (f" Characters: {cast}." if cast else "")
+               "portrait, NO giant face, no face filling the frame. "
+               "NO text, NO words, NO letters anywhere in the image — "
+               "the spoken line is heard in the voice, never written "
+               "on screen.")
+    return (f"{STYLE}. {framing} On screen: {visual}. "
+            f"Setting: {b.get('scene', '')}."
+            + (f" Characters: {cast}." if cast else ""))
 
 
 def fit(path, owl=False):

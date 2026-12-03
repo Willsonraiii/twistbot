@@ -111,13 +111,28 @@ Write {OPTIONS} DIFFERENT story options. Rules for each:
   give each a fixed visual description (age, clothing colors, hair, one distinctive
   feature). Every "speaker" must be a name in "cast". At least 2 different
   characters must speak in the episode.
-- "scene" = a vivid visual description of the shot (setting, action, mood, camera angle). Do not put text in the image.
-  The speaker should be FRONT-FACING in the scene, so the audience can see them talk.
+- "scene" = the SETTING of the shot: where it takes place and the mood
+  (a grand museum hall at night, a cosy bakery at dawn). Do not put text in the image.
+- "visual" = what is ON SCREEN during that exact line — a concrete, filmable
+  description, max 25 words: who is where, doing what, what object is visible,
+  what expression or action matches the words. It must be derivable from the
+  line itself: if the line mentions an object that IS there (lock, case,
+  loaf, key), that object MUST be visible in the visual; if the line is a
+  question, the speaker must be shown looking at the thing being asked
+  about; if the line is a reaction (shock, accusation, laughter, fear),
+  the speaker's body and face must show that reaction. If the line says
+  an object is GONE / missing / stolen, the visual shows the EMPTY place
+  it was — and must NOT name the missing object at all, because the
+  image model latches onto the noun and draws it anyway (it drew a crown
+  in an "empty" case). The visual is what the camera shows while the
+  line is spoken — if the visual shows something else, the beat is
+  useless. The speaker must be visible in the scene, facing the thing they
+  are talking about.
 - "sfx" is one of: {SFX}. Use sparingly, only at big moments.
 Return ONLY JSON:
 {{"stories":[{{"title":"max 60 chars, curiosity-driven","twist":"one sentence","moral":"one sentence",
 "cast":{{"Owl":"wise owl detective in a brown coat and round glasses","Name":"visual description"}},
-"beats":[{{"speaker":"Owl","line":"...","scene":"...","cast":["Owl","Name"],"sfx":"none"}}],
+"beats":[{{"speaker":"Owl","line":"...","scene":"...","visual":"...","cast":["Owl","Name"],"sfx":"none"}}],
 "description":"two engaging lines for the video description","tags":["mystery","story","moral"]}}]}}"""
 
 
@@ -156,6 +171,19 @@ Be harsh: 7 means good, 9 means excellent. Return ONLY JSON:
 {{"scores":[{{"i":0,"hook":0,"twist":0,"pace":0,"originality":0,"emotion":0,"total":0}}]}}
 total = average of the six scores.
 Stories: {json.dumps(items)}"""
+
+
+def _derive_visual(story, b):
+    """Fallback visual for beats written before the visual field existed
+    (old queued stories have only scene + line): derive it from the
+    line + scene, so the image prompt still shows what is being said,
+    not just the setting. The line itself is quoted in, so any object
+    the line mentions is in the prompt and therefore in the picture."""
+    sp = _beat_speaker(story, b)
+    line = _beat_text(b)
+    scene = (b.get("scene") or "").strip()
+    base = f"{sp} in the scene, acting out this line: \"{line}\"."
+    return f"{base} {scene}" if scene else base
 
 
 def valid(s):
@@ -197,6 +225,12 @@ def valid(s):
             if sp not in s["cast"]:
                 return False
             speakers.add(sp)
+            # Every beat needs a visual: what is on screen while this
+            # exact line is spoken. A beat without one gets it derived
+            # from its line + scene, so an old story still renders
+            # aligned instead of showing a generic setting.
+            if not isinstance(x.get("visual"), str) or not x["visual"].strip():
+                x["visual"] = _derive_visual(s, x)
             if line.endswith(("!", "?")):
                 lively += 1
             x["cast"] = [n for n in x.get("cast", []) if n in s["cast"]]
