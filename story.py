@@ -19,6 +19,27 @@ FORMATS = [
 SFX = "none|door|footsteps|gasp|sting|whoosh|thump|ding"
 
 
+def _stories_from(data):
+    """Gemini sometimes returns a bare list instead of {"stories": [...]}.
+    Accept both shapes, and never crash with '"list" object has no attribute "get"'. """
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        v = data.get("stories", [])
+        return v if isinstance(v, list) else []
+    return []
+
+
+def _scores_from(data):
+    """Accept {"scores": [...]} or a bare list of score objects."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        v = data.get("scores", [])
+        return v if isinstance(v, list) else []
+    return []
+
+
 def gem(prompt, temp=1.0):
     global _good
     order = ([_good] if _good else []) + [m for m in MODELS if m != _good]
@@ -96,10 +117,20 @@ Stories: {json.dumps(items)}"""
 
 def valid(s):
     try:
-        b = s["beats"]
+        if not isinstance(s, dict):
+            return False
+        b = s.get("beats")
+        if not isinstance(b, list):
+            return False
+        if not isinstance(s.get("cast", {}), dict):
+            s["cast"] = {}
         if not 8 <= len(b) <= 14:
             return False
         for x in b:
+            if not isinstance(x, dict):
+                return False
+            if not isinstance(x.get("narration"), str) or not isinstance(x.get("scene"), str):
+                return False
             if not x["narration"].strip() or not x["scene"].strip() or len(x["narration"].split()) > 24:
                 return False
         s.setdefault("cast", {})
@@ -120,11 +151,11 @@ def make_story(fmt, past):
     """Returns (story, score). Tries up to 2 rounds, keeps the best story seen."""
     best, best_score = None, -1.0
     for _ in range(2):
-        stories = [s for s in gem(gen_prompt(fmt, past)).get("stories", []) if valid(s)]
+        stories = [s for s in _stories_from(gem(gen_prompt(fmt, past))) if valid(s)]
         if not stories:
             continue
         try:
-            scores = {x["i"]: float(x["total"]) for x in gem(score_prompt(stories), 0.2)["scores"]}
+            scores = {x["i"]: float(x["total"]) for x in _scores_from(gem(score_prompt(stories), 0.2)) if isinstance(x, dict) and "i" in x and "total" in x}
         except Exception:
             scores = {}
         for i, s in enumerate(stories):
