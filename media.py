@@ -4,10 +4,14 @@ Each beat is one character SPEAKING:
   * the character gets their own expressive Edge TTS voice (free,
     no key), with a different pitch and rate per character, so no
     two speakers sound the same and nobody sounds flat;
-  * the speaker's front-facing portrait is animated while they
-    talk — a loudness-driven mouth flap from their own audio,
-    with a small head bob — composited over the scene image,
-    which still gets Ken Burns motion;
+  * the speaker's tight headshot portrait fills the screen while
+    they talk — a loudness-driven mouth flap from their own audio,
+    with a small head bob. The mouth is placed ONLY where a face
+    detector actually found a face (see _detect_mouth); if no face
+    is found, no mouth is drawn at all. There is NO portrait box
+    pasted over the scene: each beat starts with a short
+    establishing shot of the scene (0.7 s, Ken Burns motion),
+    then cuts to the full-screen talking portrait;
   * captions burn in the speaker's name in their colour.
 
 HONEST LIMITS (do not oversell this):
@@ -25,6 +29,10 @@ HONEST LIMITS (do not oversell this):
 import os, glob, random, asyncio, subprocess, base64, io, math, shutil, time, hashlib
 import requests
 import numpy as np
+try:
+    import cv2
+except Exception:  # opencv not installed: portraits render with head bob only, no mouth
+    cv2 = None
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -258,15 +266,21 @@ def beat_prompt(story, b):
 
 
 def portrait_prompt(story, speaker):
-    """Front-facing portrait of one character, for the talking head.
+    """TIGHT headshot of one character, for the full-screen talking shot.
 
     One portrait per character per episode (not per beat), so the
     image cost stays at 10-12 scene images + 2-4 portraits.
+    The face must fill most of the frame and be centred: the mouth
+    is located by face detection, and a small face in a wide shot
+    makes detection unreliable. A beaked character (the Owl) gets
+    the same tight headshot; its "mouth" is placed just below the
+    beak from the detected eye positions.
     """
     desc = story["cast"].get(speaker, speaker)
-    return (f"{STYLE}. Front-facing portrait, head and shoulders, looking "
-            f"straight at the camera, mouth closed, plain dark background. "
-            f"Character: {speaker}, {desc}.")
+    return (f"{STYLE}. Extreme close-up headshot, face fills 80 percent "
+            f"of the frame, centred, facing straight at the camera, mouth "
+            f"closed, plain dark background, no other people, no body, "
+            f"no hands. Character: {speaker}, {desc}.")
 
 
 def fit(path, owl=False):
@@ -308,7 +322,136 @@ def tts_one(text, voice, out, pitch_semi=0, rate_pct=0):
     return asyncio.run(_tts(text, voice, out, pitch_semi, rate_pct))
 
 
-# ---------- talking portrait: loudness-driven mouth flap ----------
+# ---------- talking portrait: face-detected mouth flap ----------
+SCENE_DUR = 0.7  # establishing shot of the scene at the start of each beat
+
+
+def _detect_mouth(img_path):
+    """Find where the mouth goes, from the face itself — never a guess.
+
+    img_path must be the portrait already fitted to 1080x1920, so the
+    returned coordinates are in final-frame pixels.
+    Returns {"mx", "my", "mw", "mh"} or None when no face was found.
+    No face -> NO mouth (head bob + zoom only). A missing mouth is
+    far better than a mouth drawn on a chest, which is what a fixed
+    "64% down the portrait" heuristic did: generated head-and-
+    shoulders portraits put the face in the top third, so 64% down
+    was the torso/apron.
+
+    Detection runs on a 540 px wide downscale of the portrait (fast,
+    and Haar/Hough are reliable at that size); coordinates are scaled
+    back to 1080x1920.
+
+    Method 1 (human faces): OpenCV Haar frontal face, largest box,
+    minNeighbors=5, box at least 35% of the image width and starting
+    in the upper half. The mouth is anchored on the EYES when two
+    are found (mouth line = eye line + 0.95 * eye distance, width
+    0.45 * eye distance — measured on real generated portraits);
+    otherwise it falls back to 79% down the face box, 25% of the
+    face width wide. The box is cross-checked with the eye cascade:
+    if eyes ARE found and none of their centres lies in the upper
+    two-thirds of the face box, the box is a false positive (e.g.
+    a chest pattern) and is rejected.
+    Method 2 (beaked / non-human faces, e.g. the Owl): Haar finds
+    no face on an owl, so fall back to HoughCircles irises — the
+    two large round eyes. A pair only counts if both circles are
+    iris-sized (0.07–0.18 of the image width), the eye line is in
+    the upper-middle band (20–55% of the height), the pair is
+    roughly centred, and the eye distance is 0.30–0.55 of the width
+    — feather swirls and coat buttons fail those checks. The mouth
+    sits just below the beak tip, at eye-line + 0.9 * eye distance.
+    """
+    if cv2 is None:
+        return None
+    img = cv2.imread(img_path)
+    if img is None:
+        return None
+    small = cv2.resize(img, (540, 960))
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    gray = cv2.equalizeHist(gray)
+    h, w = gray.shape  # 960, 540
+    scale = img.shape[1] / w  # 2.0 for a 1080x1920 fitted portrait
+
+    def _eyes():
+        try:
+            ec = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_eye.xml")
+            found = ec.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5,
+                                        minSize=(15, 15))
+        except Exception:
+            return []
+        return [(int(x + ew / 2), int(y + eh / 2), int(ew))
+                for x, y, ew, eh in found if ew >= 15]
+
+    def _eye_pair(centres):
+        """Two eye centres, similar height, sensibly spaced. Largest first."""
+        cs = sorted(centres, key=lambda c: -c[2])
+        for i in range(len(cs)):
+            for j in range(i + 1, len(cs)):
+                x1, y1, _ = cs[i]
+                x2, y2, _ = cs[j]
+                ed = abs(x2 - x1)
+                if (abs(y1 - y2) <= 0.25 * max(cs[i][2], cs[j][2]) + 10
+                        and 0.20 * w <= ed <= 0.60 * w):
+                    return (x1 + x2) // 2, (y1 + y2) // 2, ed
+        return None
+
+    # --- Method 1: Haar face ---
+    try:
+        cc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        faces = cc.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5,
+                                    minSize=(w // 6, w // 6))
+    except Exception:
+        faces = []
+    faces = [tuple(map(int, f)) for f in faces
+             if f[2] >= 0.35 * w and f[1] < 0.50 * h]
+    if faces:
+        fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
+        centres = _eyes()
+        if centres and not any(fx <= cx <= fx + fw and fy <= cy <= fy + int(fh * 0.67)
+                               for cx, cy, _ in centres):
+            pass  # false positive: fall through to the iris method
+        else:
+            pair = _eye_pair(centres)
+            if pair is not None:
+                ex, ey, ed = pair
+                return {"mx": int(ex * scale), "my": int((ey + 0.95 * ed) * scale),
+                        "mw": int(0.45 * ed * scale), "mh": int(0.10 * fh * scale)}
+            return {"mx": int((fx + fw // 2) * scale), "my": int((fy + fh * 0.79) * scale),
+                    "mw": int(fw * 0.25 * scale), "mh": int(fh * 0.08 * scale)}
+    # --- Method 2: two round irises (owl eyes) ---
+    try:
+        blur = cv2.medianBlur(gray, 5)
+        circles = cv2.HoughCircles(blur, cv2.HOUGH_GRADIENT, dp=1,
+                                   minDist=w // 4, param1=100, param2=60,
+                                   minRadius=int(w * 0.07), maxRadius=int(w * 0.18))
+    except Exception:
+        circles = None
+    if circles is not None:
+        cs = sorted((tuple(map(int, c)) for c in circles[0]),
+                    key=lambda c: -c[2])
+        best = None
+        for i in range(len(cs)):
+            for j in range(i + 1, len(cs)):
+                x1, y1, r1 = cs[i]
+                x2, y2, r2 = cs[j]
+                ed = abs(x2 - x1)
+                ey = (y1 + y2) // 2
+                mx = (x1 + x2) // 2
+                if (abs(r1 - r2) <= 0.35 * max(r1, r2)
+                        and abs(y1 - y2) <= 0.30 * max(r1, r2)
+                        and 0.30 * w <= ed <= 0.55 * w
+                        and 0.20 * h <= ey <= 0.55 * h
+                        and 0.35 * w <= mx <= 0.65 * w):
+                    cand = (min(r1, r2), mx, ey, ed)
+                    if best is None or cand[0] > best[0]:
+                        best = cand
+        if best is not None:
+            _, mx, ey, ed = best
+            return {"mx": int(mx * scale), "my": int((ey + 0.90 * ed) * scale),
+                    "mw": int(0.35 * ed * scale), "mh": int(0.22 * ed * scale)}
+    return None
+
+
 def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
     """Per-frame mouth openness 0..1 from the audio loudness envelope.
 
@@ -342,75 +485,91 @@ def _audio_openness(mp3_path, n_frames, fps=25, sr=16000):
     return np.clip((env - 0.10) / 0.75, 0, 1) ** 0.7
 
 
-def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4, fps=25):
-    """Render the speaker's portrait talking: mouth flap + head bob.
+def _draw_mouth(frame, mx, my, mw, mh, op):
+    """Draw a mouth that looks like a mouth, not a flat red slit.
 
-    Portrait is 540x720. Mouth geometry is a heuristic for a
-    front-facing head-and-shoulders portrait (mouth centre ~64% down,
-    ~27% wide); generated portraits vary, so the mouth is drawn
-    small and soft-edged and the original mouth is covered with a
-    chin-coloured patch first. No eye blink is drawn: eye positions
-    are unknown for generated portraits and a blink in the wrong
-    place would look worse than no blink.
+    frame is the PIL frame (drawn on in place). Closed (op < 0.12):
+    a thin dark lip line with a faint lower-lip shadow. Open: a
+    dark mouth interior with the tongue at the bottom and teeth at
+    the top — drawn on an overlay and clipped to the mouth ellipse,
+    so the teeth never stick out above the mouth like a white bar.
     """
-    PW, PH = 540, 720
+    d = ImageDraw.Draw(frame)
+    if op < 0.12:
+        d.line([mx - mw * 0.40, my, mx + mw * 0.40, my],
+               fill=(70, 35, 28), width=max(3, int(mh * 0.18)))
+        d.ellipse([mx - mw * 0.30, my + mh * 0.10, mx + mw * 0.30,
+                   my + mh * 0.45], fill=(150, 100, 90))
+        return
+    h = max(6.0, op * mh) * 1.15
+    w = mw * (0.72 + 0.28 * op) * 1.12
+    ow, oh = int(w) + 4, int(h) + 4
+    ov = Image.new("RGB", (ow, oh), (45, 15, 12))
+    od = ImageDraw.Draw(ov)
+    th = h * 0.45
+    od.ellipse([ow * 0.22, oh - th, ow * 0.78, oh], fill=(175, 85, 80))
+    if op > 0.55:
+        od.rectangle([ow * 0.15, 0, ow * 0.85, h * 0.26], fill=(240, 235, 225))
+    mask = Image.new("L", (ow, oh), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, ow - 1, oh - 1], fill=255)
+    frame.paste(ov, (int(mx - ow // 2), int(my - oh // 2)), mask)
+
+
+def _render_talking_portrait(portrait_path, mp3_path, duration, speaker, out_mp4, fps=25):
+    """Render the speaker's portrait FULL-SCREEN (1080x1920) talking.
+
+    portrait_path must already be fitted to 1080x1920. The mouth is
+    placed by _detect_mouth; if it returns None, no mouth and no
+    cover patch are drawn at all — the shot still moves with a
+    small head bob and a slow zoom. The original mouth is covered
+    The open mouth is drawn slightly larger than the original lips
+    so it covers them; no colour patch is pasted (a sampled patch
+    showed up as a pale halo on skin and a grey blob on feathers).
+    There is deliberately NO inset box and NO overlay on a scene:
+    this clip is the whole frame.
+    """
     img = Image.open(portrait_path).convert("RGB")
-    r = max(PW / img.width, PH / img.height)
-    img = img.resize((math.ceil(img.width * r), math.ceil(img.height * r)), Image.LANCZOS)
-    l, t = (img.width - PW) // 2, (img.height - PH) // 2
-    base = img.crop((l, t, l + PW, t + PH))
-    mx, my = PW // 2, int(PH * 0.64)
-    mw, mh_max = int(PW * 0.27), int(PH * 0.055)
-    # Chin colour just below the mouth, for the soft patch.
-    arr = np.asarray(base.crop((mx - 20, my + mh_max, mx + 20, my + mh_max + 30)), dtype=np.float32)
-    chin = tuple(int(v) for v in arr.reshape(-1, 3).mean(axis=0))
-    pw, ph = int(mw * 1.15), max(18, int(mh_max * 0.5))
-    tile = Image.new("RGB", (pw, ph), chin)
-    mask = Image.new("L", (pw, ph), 0)
-    ImageDraw.Draw(mask).ellipse([0, 0, pw - 1, ph - 1], fill=255)
-    mask = mask.filter(ImageFilter.GaussianBlur(radius=5))
+    if img.size != (W, H):
+        r = max(W / img.width, H / img.height)
+        img = img.resize((math.ceil(img.width * r), math.ceil(img.height * r)), Image.LANCZOS)
+        l, t = (img.width - W) // 2, (img.height - H) // 2
+        img = img.crop((l, t, l + W, t + H))
+    # Overscan for the head bob: crop a moving 1080x1920 window.
+    big = img.resize((1140, 2028), Image.LANCZOS)
+    mouth = _detect_mouth(portrait_path)
+    # No cover patch: sampling a "cheek colour" and pasting it over
+    # the original mouth left a visible pale halo on humans and a
+    # grey blob on the Owl's white feathers. Instead the open mouth
+    # is drawn slightly larger than the original lips (see
+    # _draw_mouth), so it swallows them, and the closed mouth is
+    # just a line drawn on the original lips.
     colour = _hex_to_rgb(speaker_colour(speaker))
     try:
-        font_name = ImageFont.truetype(FONT_PATH, 34)
+        font_name = ImageFont.truetype(FONT_PATH, 44)
     except Exception:
         font_name = ImageFont.load_default()
     n_frames = max(1, int(round(duration * fps)))
     openness = _audio_openness(mp3_path, n_frames, fps=fps)
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{PW}x{PH}", "-r", str(fps), "-i", "pipe:0",
+           "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0",
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
            "-pix_fmt", "yuv420p", "-r", str(fps), out_mp4]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     try:
         for i in range(n_frames):
             op = float(openness[i])
-            dy = int(round(2 * op)) - 1  # tiny head bob with the voice
-            frame = Image.new("RGB", (PW, PH), chin)
-            frame.paste(base, (0, dy))
+            dy = int(round(3 * op)) - 1  # tiny head bob with the voice
+            frame = big.crop((30, 54 + dy, 30 + W, 54 + dy + H))
             d = ImageDraw.Draw(frame)
-            frame.paste(tile, (mx - pw // 2, my - ph // 2 + dy), mask)
-            if op < 0.12:
-                d.arc([mx - mw * 0.40, my - mh_max * 0.30 + dy,
-                       mx + mw * 0.40, my + mh_max * 0.30 + dy],
-                      start=15, end=165, fill=(90, 45, 35), width=3)
-                d.line([mx - mw * 0.32, my + dy, mx + mw * 0.32, my + dy],
-                       fill=(70, 35, 28), width=3)
-            else:
-                h = max(6.0, op * mh_max)
-                w = mw * (0.72 + 0.28 * op)
-                d.ellipse([mx - w / 2, my - h / 2 + dy, mx + w / 2, my + h / 2 + dy],
-                          fill=(40, 12, 10))
-                th = h * 0.45
-                d.ellipse([mx - w * 0.28, my + h / 2 - th + dy,
-                           mx + w * 0.28, my + h / 2 + dy], fill=(170, 70, 70))
-                if op > 0.55:
-                    d.ellipse([mx - w * 0.42, my - h / 2 + dy,
-                               mx + w * 0.42, my - h / 2 + h * 0.28 + dy],
-                              fill=(245, 240, 230))
+            if mouth is not None:
+                mx, my, mw, mh = mouth["mx"], mouth["my"], mouth["mw"], mouth["mh"]
+                # Frame-relative coordinates (crop offset 30, 54+dy).
+                fx, fy = mx - 30, my - 54 - dy
+                _draw_mouth(frame, fx, fy, mw, mh, op)
             # Speaker name chip, in the speaker's colour.
             nw = d.textlength(speaker, font=font_name)
-            d.rounded_rectangle([16, 16, 16 + nw + 28, 62], radius=14, fill=colour)
-            d.text((30, 20), speaker, font=font_name, fill=(255, 255, 255))
+            d.rounded_rectangle([20, 20, 20 + nw + 36, 78], radius=16, fill=colour)
+            d.text((38, 24), speaker, font=font_name, fill=(255, 255, 255))
             proc.stdin.write(frame.tobytes())
     finally:
         proc.stdin.close()
@@ -480,12 +639,15 @@ def render(story, wd, out):
     ensure_assets()
     seed = abs(hash(story["title"])) % 100000
     voices = assign_voices(story.get("cast", {}))
-    # One talking portrait per character (not per beat): 2-4 images.
+    # One tight headshot per character (not per beat): 2-4 images.
+    # Each portrait is fitted to 1080x1920 once and its mouth position
+    # is detected once here (cached per character).
     portraits = {}
     for j, name in enumerate(sorted(story.get("cast", {}))):
         ppath = f"{wd}/portrait-{j}.jpg"
         try:
             gen_image(portrait_prompt(story, name), seed + 1000 + j, ppath)
+            fit(ppath)
         except Exception:
             ppath = None  # fall back to the scene image for this speaker
         portraits[name] = ppath
@@ -504,33 +666,34 @@ def render(story, wd, out):
         if not w:  # fallback: spread words evenly
             toks = line.split()
             w = [(vd * k / len(toks), vd * (k + 1) / len(toks), tk) for k, tk in enumerate(toks)]
-        words_all += [(t0 + s, t0 + e, tx, speaker) for s, e, tx in w]
-        run(["ffmpeg", "-y", "-i", mp3, "-af", f"apad=whole_dur={d}", "-ar", "44100", "-ac", "1", f"{wd}/{i}.wav"])
-        N = int(d * 30)
+        # Words start when the portrait starts (after the scene shot).
+        words_all += [(t0 + SCENE_DUR + s, t0 + SCENE_DUR + e, tx, speaker) for s, e, tx in w]
+        # Voice starts with the portrait: delay the audio by the scene shot.
+        run(["ffmpeg", "-y", "-i", mp3, "-af",
+             f"adelay={int(SCENE_DUR * 1000)}|{int(SCENE_DUR * 1000)},apad=whole_dur={SCENE_DUR + d}",
+             "-ar", "44100", "-ac", "1", f"{wd}/{i}.wav"])
+        # Establishing shot of the scene (0.7 s, Ken Burns, no portrait
+        # on top of it — the scene and the portrait never overlap).
+        n_scene = max(1, int(SCENE_DUR * 30))
         run(["ffmpeg", "-y", "-i", img, "-vf",
-             f"scale=1458:2592,zoompan={zoom(i, N)}:d={N}:s=1080x1920:fps=30,"
-             f"fade=t=in:st=0:d=0.1,fade=t=out:st={d - 0.1:.2f}:d=0.1",
-             "-t", f"{d:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-threads", str(T),
-             "-pix_fmt", "yuv420p", f"{wd}/{i}.mp4"])
-        # Talking portrait over the scene (top centre, 540x720 at 270,110).
-        # If the portrait failed, the scene image itself is the portrait
-        # source — the mouth position is then approximate, not exact.
+             f"scale=1458:2592,zoompan={zoom(i, n_scene)}:d={n_scene}:s=1080x1920:fps=30,"
+             f"fade=t=in:st=0:d=0.1,fade=t=out:st={SCENE_DUR - 0.1:.2f}:d=0.1",
+             "-t", f"{SCENE_DUR:.2f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+             "-threads", str(T), "-pix_fmt", "yuv420p", f"{wd}/{i}-scene.mp4"])
+        # Full-screen talking portrait. If the portrait failed, the
+        # scene image itself is the portrait source; _detect_mouth
+        # then either finds a face in it or draws no mouth at all.
         ppath = portraits.get(speaker) or img
         talk_mp4 = f"{wd}/{i}-talk.mp4"
         _render_talking_portrait(ppath, mp3, d, speaker, talk_mp4)
-        run(["ffmpeg", "-y", "-i", f"{wd}/{i}.mp4", "-i", talk_mp4,
-             "-filter_complex", "[0:v][1:v]overlay=270:110",
-             "-t", f"{d:.2f}", "-c:v", "libx264", "-preset", "veryfast",
-             "-crf", "21", "-threads", str(T), "-pix_fmt", "yuv420p",
-             f"{wd}/{i}-final.mp4"])
-        clips.append(f"{wd}/{i}-final.mp4")
+        clips.append(f"{wd}/{i}-scene.mp4")
+        clips.append(talk_mp4)
         wavs.append(f"{wd}/{i}.wav")
         if b.get("sfx", "none") != "none" and os.path.exists(f"{A}/sfx/{b['sfx']}.wav"):
             sfx.append((f"{A}/sfx/{b['sfx']}.wav", int((t0 + 0.1) * 1000)))
         os.remove(img)
         os.remove(mp3)
-        os.remove(talk_mp4)
-        t0 += d
+        t0 += SCENE_DUR + d
     open(f"{wd}/vl.txt", "w").write("".join(f"file '{c}'\n" for c in clips))
     open(f"{wd}/al.txt", "w").write("".join(f"file '{a}'\n" for a in wavs))
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", f"{wd}/vl.txt", "-c", "copy", f"{wd}/video.mp4"])
