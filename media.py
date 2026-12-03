@@ -147,6 +147,8 @@ def gen_image(prompt, seed, out):
                         errs.append(f"{gm}: {r.status_code} {r.text[:200]}")
                         continue
                     for part in r.json()["candidates"][0]["content"]["parts"]:
+                        if not isinstance(part, dict):
+                            continue
                         d = part.get("inlineData") or part.get("inline_data")
                         if d:
                             open(out, "wb").write(base64.b64decode(d["data"]))
